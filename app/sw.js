@@ -16,8 +16,7 @@ self.addEventListener('install', (e) => {
 self.addEventListener('activate', (e) => {
   e.waitUntil(
     caches.keys()
-      // Heavy and Receipts share this origin and its caches: delete only our own.
-      .then((keys) => Promise.all(keys.filter((k) => k.startsWith('macro-') && k !== CACHE).map((k) => caches.delete(k))))
+      .then((keys) => Promise.all(keys.map((k) => (k === CACHE ? null : caches.delete(k)))))
       .then(() => self.clients.claim())
   );
 });
