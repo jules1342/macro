@@ -722,8 +722,10 @@
 
     // Single point for Anthropic requests. Throws errors tagged with a `kind`
     // so failures can be told apart: network vs HTTP status vs bad response.
-    const anthropicCall = async (messages, apiKey, maxTokens) => {
+    const anthropicCall = async (messages, apiKey, maxTokens, effortOverride) => {
       if (!apiKey) { const e = new Error('NO_API_KEY'); e.kind = 'no_key'; throw e; }
+      // A caller can fix the effort for its own kind of request (label reads).
+      const effort = AI_EFFORTS.some(x => x.id === effortOverride) ? effortOverride : currentEffort();
       aiProgress.start();
       try {
         let resp;
@@ -742,8 +744,8 @@
             // estimates drift, raise effort before changing anything else.
             body: JSON.stringify({
               model: currentModel(),
-              max_tokens: Math.round(maxTokens * AI_EFFORTS.find(x => x.id === currentEffort()).scale),
-              output_config: { effort: currentEffort() },
+              max_tokens: Math.round(maxTokens * AI_EFFORTS.find(x => x.id === effort).scale),
+              output_config: { effort },
               stream: true,
               messages
             })
@@ -828,7 +830,7 @@
       }
     };
 
-    const callVision = async (fileOrDataUrl, prompt, apiKey) => {
+    const callVision = async (fileOrDataUrl, prompt, apiKey, effortOverride) => {
       if (!apiKey) { const e = new Error('NO_API_KEY'); e.kind = 'no_key'; throw e; }
       let parts;
       try { parts = await imageToParts(fileOrDataUrl); }
@@ -840,7 +842,7 @@
             { type: "image", source: { type: "base64", media_type: parts.mediaType, data: parts.data } },
             { type: "text", text: prompt }
           ]
-        }], apiKey, 12000);
+        }], apiKey, 12000, effortOverride);
         return parseJsonReply(text);
       });
     };
@@ -1047,7 +1049,11 @@ Return ONLY this JSON (no markdown, no preamble):
   "per_serving": { "energy_kj": <number|null>, "energy_kcal": <number|null>, "protein_g": <number|null>, "carbs_g": <number|null>, "fat_g": <number|null> },
   "per_100g":   { "energy_kj": <number|null>, "energy_kcal": <number|null>, "protein_g": <number|null>, "carbs_g": <number|null>, "fat_g": <number|null> }
 }`,
-        key);
+        // Always low effort, whatever Settings says (Julian, 2026-12-08). A label
+        // read copies printed numbers and the code does all the maths, so the
+        // extra thinking only added wait. Meal photos and descriptions keep the
+        // effort chosen in Settings.
+        key, 'low');
       return normaliseLabel(raw);
     };
 
@@ -1314,7 +1320,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2026-12-08a-speed-pass';
+    const BUILD_VERSION = '2026-12-08b-label-low-effort';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
