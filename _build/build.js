@@ -29,7 +29,13 @@ const reactDom = fs.readFileSync(path.join(BUILD_DIR, 'vendor', 'react-dom.js'),
 // 1. Extract + precompile the JSX (strip Babel, no runtime transpile needed)
 const m = html.match(/<script type="text\/babel"[^>]*>([\s\S]*?)<\/script>/);
 if (!m) throw new Error('babel script block not found');
-const compiled = babel.transformSync(m[1], { presets: [[require.resolve('@babel/preset-react'), { runtime: 'classic', development: false }]], compact: false, comments: false }).code;
+// Minified: whitespace and comments only, no renaming. The app code is about
+// two thirds of the page, and the phone downloads and parses all of it.
+const compiled = babel.transformSync(m[1], { presets: [[require.resolve('@babel/preset-react'), { runtime: 'classic', development: false }]], minified: true, comments: false }).code;
+
+// The build string, read from the source before minifying changes its quotes.
+const bv = m[1].match(/const BUILD_VERSION = '([^']+)'/);
+if (!bv) throw new Error('BUILD_VERSION not found in macro.html');
 
 // Sanity: compiled output must be valid JS and not contain a closing-script seq
 if (/<\/script/i.test(compiled)) throw new Error('compiled code contains </script');
@@ -50,10 +56,13 @@ html = html.replace(/<script type="text\/babel"[^>]*>[\s\S]*?<\/script>/, () => 
 if (/unpkg\.com/.test(html)) throw new Error('unpkg reference still present after build');
 if (/—/.test(html)) throw new Error('em dash found in source; remove it before shipping');
 
-// Surface the build string so a ship can be checked against Settings, Diagnostics
-const bv = html.match(/const BUILD_VERSION = '([^']+)'/);
+// Stamp the build into the <head>. The service worker refuses to cache a page
+// without this tag, and the app compares it with its own build to offer an
+// update, so a build without it must not ship.
+if (!/<meta name="macro-build" content="dev" \/>/.test(html)) throw new Error('macro-build meta tag not found in macro.html');
+html = html.replace(/<meta name="macro-build" content="dev" \/>/, () => '<meta name="macro-build" content="' + bv[1] + '" />');
 
 fs.writeFileSync(OUT, html);
 console.log('built', OUT);
 console.log('  bytes:', html.length);
-console.log('  BUILD_VERSION:', bv ? bv[1] : '(not found)');
+console.log('  BUILD_VERSION:', bv[1]);

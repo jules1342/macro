@@ -15,7 +15,7 @@ Hosted on GitHub Pages at https://jules1342.github.io/macro/
 ```
 node "_build/build.js"
 ```
-Bump `BUILD_VERSION` in `macro.html` before every ship. Settings, Diagnostics shows the running build string on the phone, so you can tell what is live. The build refuses to write if the compiled code fails to parse, if an unpkg reference survives, or if an em dash is in the source.
+Bump `BUILD_VERSION` in `macro.html` before every ship. Settings, Diagnostics shows the running build string on the phone, so you can tell what is live. The build refuses to write if the compiled code fails to parse, if an unpkg reference survives, if an em dash is in the source, or if the `macro-build` meta tag is absent.
 
 Babel lives in `_build/node_modules/`, which is git-ignored. If it goes missing:
 ```
@@ -25,7 +25,7 @@ npm install --no-save @babel/core @babel/preset-react
 ## Deploy
 A GitHub Actions workflow (`.github/workflows/pages.yml`) publishes `app/` on every push to `main`.
 
-To ship a change: edit `macro.html`, bump `BUILD_VERSION`, build, then commit and push. `_build/deploy.cmd` does all three in one go. The site updates about a minute after the push, and the phone picks it up on the next open, because the service worker fetches the page network-first.
+To ship a change: edit `macro.html`, bump `BUILD_VERSION`, build, then commit and push. `_build/deploy.cmd` does all three in one go. The site updates about a minute after the push. The phone opens the app from its cache and gets the new build in the background. An "Update ready" bar then offers a reload, and the next open has the new build in all cases.
 
 ## Install on the phone
 Open the site in Chrome on Android, tap the menu, Add to Home screen. It opens full screen and works offline.

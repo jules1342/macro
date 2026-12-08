@@ -11,17 +11,33 @@ Context that is not visible in the code. Read this before touching anything in M
 node "_build/build.js"
 ```
 
-`build.js` inlines React from `_build/vendor/` and precompiles the JSX with the classic runtime. It uses a **function replacement, not a string replacement**, because React's minified code contains `$` sequences that corrupt a string replace. It refuses to write if the compiled output fails to parse, if an `unpkg` reference survives, or if an em dash is in the source. It prints the `BUILD_VERSION` it wrote, so the string to check in Settings, Diagnostics is visible at build time.
+`build.js` inlines React from `_build/vendor/` and precompiles the JSX with the classic runtime. The app code is minified (white space and comments only, no renamed names). The build also writes `BUILD_VERSION` into the `macro-build` meta tag in the `<head>`, and it stops if the tag is absent. It uses a **function replacement, not a string replacement**, because React's minified code contains `$` sequences that corrupt a string replace. It refuses to write if the compiled output fails to parse, if an `unpkg` reference survives, or if an em dash is in the source. It prints the `BUILD_VERSION` it wrote, so the string to check in Settings, Diagnostics is visible at build time.
 
 Babel lives in `_build/node_modules/`. Three "Cannot find module @babel/preset-react" failures looked like the synced folder pruning it, and were not: Babel resolves preset **names** against the working directory, so `node _build/build.js` from the project root failed while `cd _build && node build.js` worked. The preset is now required by absolute path, so the build runs from any cwd. `build.js` also reinstalls Babel if it is genuinely absent, and `_build/package.json` declares it.
 
-**Deploy is a push.** The folder is a git repo on `github.com/jules1342/macro`, and a GitHub Actions workflow publishes `app/` on every push to `main`. `_build/deploy.cmd` builds, commits and pushes in one step. The site updates about a minute later, and the phone picks it up on the next open, because the service worker fetches the page network-first.
+**Deploy is a push.** The folder is a git repo on `github.com/jules1342/macro`, and a GitHub Actions workflow publishes `app/` on every push to `main`. `_build/deploy.cmd` builds, commits and pushes in one step. The site updates about a minute later. See "How the page loads" for when the phone gets it.
 
 The address is fixed:
 
     https://jules1342.github.io/macro/
 
 This replaced Netlify Drop, which minted a new URL on every drop and repeatedly left Julian several builds behind. It also matters for Drive: Google only allows sign-in from a registered origin, so **this address must never change**.
+
+## How the page loads
+
+The service worker (`app/sw.js`) serves the page from its cache immediately, then gets a fresh copy in the background (2026-12-08). Before this, the page was network-first, so each open waited for a 425 KB download, and a slow connection made the app slow to open.
+
+The result for a new deploy: the first open after the deploy shows the old build. In some seconds the app shows an "Update ready" bar with a Reload button. If Julian does not tap it, the next open has the new build. The app also asks for a fresh copy when it comes back from the background, at most one time in 10 minutes, because the installed app can stay alive for days.
+
+Three rules keep this safe:
+
+- The service worker only caches a page that has the `macro-build` meta tag. A wifi login page or an error page does not have the tag, so it cannot replace the app in the cache.
+- `UpdateBar` in `macro.html` compares the tag in the cached copy with its own `BUILD_VERSION`. Thus a build must always change `BUILD_VERSION`, or the phone does not offer it.
+- Bump `CACHE` in `app/sw.js` when `sw.js` or an icon changes. The activate step deletes every other cache on the origin, and that includes the offline cache of Heavy. Julian accepted this.
+
+The Google Fonts stylesheet loads as a print sheet and changes to `all` when it arrives, so it does not block the first paint. The service worker caches the stylesheet and the font files. The `crossorigin` attribute on the link is necessary: without it the response is opaque, and Chrome counts an opaque response as several megabytes of storage.
+
+`App` reads storage in its first render (lazy `useState`), not in an effect. With the effect, the first paint had no profile, and the onboarding screen showed for one frame.
 
 ## The icon
 
@@ -39,7 +55,7 @@ React and the JSX transpile are inlined. Do not reintroduce a CDN for them. The 
 
 Three external references remain, all deliberate:
 
-- **Google Fonts** (Fraunces, IBM Plex Sans) via `<link>`. Degrades to the fallback stack if it fails.
+- **Google Fonts** (Fraunces, IBM Plex Sans) via `<link>`, not render-blocking and cached by the service worker. Degrades to the fallback stack if it fails.
 - **`heic2any@0.0.4` from jsdelivr**, loaded lazily and only when a HEIC file is picked. It is version-pinned, which is what makes it safe: the June incident was an *unpinned* dependency, not a CDN as such. Keep the pin.
 - **The App Data relay** (`script.google.com`), called only for Drive sync and never in the boot path. The Google sign-in script is gone.
 
@@ -73,6 +89,18 @@ Three things follow from that and are easy to break:
 - **Thinking is the point, not a side effect.** It is what makes the model do the per-100g arithmetic properly instead of recalling a whole-item figure. Turning it off would undo the accuracy work.
 - **`effort` is the latency dial.** `medium` since 2026-11-01, Julian's call for accuracy over speed (it was `low`). Raise it before touching prompts if estimates drift; lower it to `low` if logging feels too slow.
 
+## AI requests stream
+
+`anthropicCall` sends `stream: true` and reads the server-sent events (2026-12-08). Streaming does not make the model faster. It has two purposes. The app can show the stage (`Sending`, `Working it out`, `Writing the answer`) and a clock through `AiStatus`, and a stream keeps a mobile connection alive during a long wait. A reply that is not a stream (content type `application/json`) is still read. A stream that stops before `message_stop` is a network error, and the app tries one more time.
+
+Three changes remove wait from the photo flow without a change to what the model sees:
+
+- The request starts as soon as the 1600 px vision image exists. The saved 384 px copy is made from that image during the request. Before, the app decoded the camera original a second time before it sent the request.
+- The add sheet opens a connection to `api.anthropic.com` (`preconnect`) while the camera is open.
+- The add sheet ignores a tap on the dimmed background while a photo, a request or an estimate that is not saved is on screen. The X still closes it.
+
+Not done, and Julian's decision: label reads at `low` effort, and fast mode (`speed: "fast"`, about twice the price). The model, the effort and the prompts did not change in this pass, and none of this was timed against the live service, because the key is on the phone.
+
 ## Averages must window on dates, not on entries
 
 Julian weighs in every few days, not daily. So "the last 7 entries" is not "the last 7 days"; it is closer to three weeks. Two calculations made that mistake and were corrected on 10 August: the headline rolling average, and the weight chart's own trend line. Both now filter on a calendar window.
@@ -93,7 +121,9 @@ The related fix: the TDEE intake loop stops before the final weigh-in day. `days
 
 ## Dates
 
-Every storage key is a local `YYYY-MM-DD` from `dateStr()`. Do not use `toISOString().split('T')[0]` for a key: it is the UTC date, which in Australia is yesterday until about 10 am. That one mistake put a seeded "today" entry under the wrong day during testing and would do the same to a real log at dinner time. Older loops in `buildSeries` and the TDEE windows still use `toISOString` internally; they are consistent with themselves because they iterate from a UTC-derived start, but any new code should use `dateStr`.
+Every storage key is a local `YYYY-MM-DD` from `dateStr()`. Do not use `toISOString().split('T')[0]` for a key: it is the UTC date, which in Australia is yesterday until about 10 am. That one mistake put a seeded "today" entry under the wrong day during testing and would do the same to a real log at dinner time. The headline TDEE windows used `toISOString` until 2026-12-08. In Australia that put the intake window one day early, so the headline figure moved by some kcal when it changed to `dateStr`. The loop in `buildSeries` still uses `toISOString`. Its dates and values agree with each other, and the only effect is that the intake charts stop at yesterday, which keeps a part-logged today out of the average. Do not change it without Julian's yes. New code must use `dateStr`.
+
+The Trends tab works out each weigh-in timestamp and each day's calorie total one time (`wts`, `dayKcal`), then finds a 7-day window with a binary search. Do not put `new Date(...)` back inside a window loop: that made the tab about twice as slow to open on a long history.
 
 ## Storage
 
