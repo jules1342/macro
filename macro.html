@@ -9,6 +9,10 @@
   <meta name="apple-mobile-web-app-status-bar-style" content="default" />
   <meta name="apple-mobile-web-app-title" content="Macro" />
   <title>Macro</title>
+  <!-- Filled in by the build with BUILD_VERSION. The service worker reads it to
+       tell a real copy of the app from a wifi login page, and the app reads it
+       from the cached copy to see whether a newer build is waiting. -->
+  <meta name="macro-build" content="dev" />
 
   <!-- Icon: real PNG files (required for Android standalone install) -->
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png?v=3" />
@@ -17,9 +21,13 @@
   <!-- PWA manifest as a real file (data-URI manifests can't install a standalone app) -->
   <link rel="manifest" href="manifest.webmanifest" />
 
-  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <!-- Fonts must never hold up the first paint. The stylesheet loads as a
+       print sheet (not render-blocking) and switches itself on when it has
+       arrived; the service worker keeps it and the font files cached, so on
+       every open after the first they are there at once, offline too.
+       crossorigin makes the response readable, which the cache needs. -->
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,400;9..144,500;9..144,600;9..144,700&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" crossorigin="anonymous" media="print" onload="this.media='all'" />
 
   <style>
     :root {
@@ -367,6 +375,15 @@
       }
     };
 
+    const dataUrlToBlob = async (dataUrl) => {
+      const m = String(dataUrl).match(/^data:([^;]+);base64,(.+)$/);
+      if (!m) throw taggedError('decode', 'the prepared image data was malformed');
+      const bin = atob(m[2]);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new Blob([bytes], { type: m[1] });
+    };
+
     // Read an image's pixel size without decoding the pixels (header only).
     const imageDims = (file) => new Promise((res) => {
       const url = URL.createObjectURL(file);
@@ -479,9 +496,12 @@
     const isBackupKey = (k) => BACKUP_KEYS.includes(k) || k.startsWith('log:');
 
     const backupPayload = () => {
-      const all = S.all();
       const data = {};
-      for (const k of Object.keys(all)) if (isBackupKey(k)) data[k] = all[k];
+      for (const k of Object.keys(localStorage)) {
+        if (!isBackupKey(k)) continue;
+        try { data[k] = JSON.parse(localStorage.getItem(k)); }
+        catch { data[k] = localStorage.getItem(k); }
+      }
       return { __app: APP_ID, __schema: 1, __saved: new Date().toISOString(), ...data };
     };
 
@@ -616,61 +636,157 @@
       return AI_MODELS.some(x => x.id === m) ? m : DEFAULT_MODEL;
     };
 
+    // What the current AI request is doing, for the waiting line under a photo.
+    // One request runs at a time, so a single shared state is enough.
+    const aiProgress = (() => {
+      const subs = new Set();
+      let st = null; // { stage: 'sending' | 'thinking' | 'writing', since: ms }
+      const emit = () => subs.forEach(fn => { try { fn(st); } catch (_) {} });
+      return {
+        get: () => st,
+        start: () => { st = { stage: 'sending', since: Date.now() }; emit(); },
+        stage: (stage) => { if (st && st.stage !== stage) { st = { ...st, stage }; emit(); } },
+        end: () => { st = null; emit(); },
+        subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); },
+      };
+    })();
+
+    // Reads a streamed reply (server-sent events). Streaming does not make the
+    // model faster. It is here for two reasons: the app can say what is
+    // happening while it waits (sending, thinking, writing), and a long
+    // silent request is the kind a mobile network drops, whereas a stream
+    // keeps the connection busy with pings.
+    const readAnthropicStream = async (resp) => {
+      let text = '', stopReason = null, done = false, buf = '';
+      const onEvent = (ev) => {
+        if (!ev || !ev.type) return;
+        if (ev.type === 'message_start') aiProgress.stage('thinking');
+        else if (ev.type === 'content_block_start') {
+          const t = ev.content_block && ev.content_block.type;
+          aiProgress.stage(t === 'text' ? 'writing' : 'thinking');
+          if (t === 'text' && ev.content_block.text) text += ev.content_block.text;
+        }
+        else if (ev.type === 'content_block_delta') {
+          if (ev.delta && ev.delta.type === 'text_delta') text += ev.delta.text || '';
+        }
+        else if (ev.type === 'message_delta') {
+          if (ev.delta && ev.delta.stop_reason) stopReason = ev.delta.stop_reason;
+        }
+        else if (ev.type === 'message_stop') done = true;
+        else if (ev.type === 'error') {
+          const m = (ev.error && ev.error.message) || 'the AI service reported an error';
+          const e = new Error(m);
+          const overloaded = ev.error && ev.error.type === 'overloaded_error';
+          e.kind = 'http'; e.status = overloaded ? 529 : 500;
+          throw e;
+        }
+      };
+      const feed = (chunk) => {
+        buf += chunk;
+        let i;
+        while ((i = buf.indexOf('\n')) >= 0) {
+          const line = buf.slice(0, i).replace(/\r$/, '');
+          buf = buf.slice(i + 1);
+          if (!line.startsWith('data:')) continue;
+          const data = line.slice(5).trim();
+          if (!data || data === '[DONE]') continue;
+          let ev = null;
+          try { ev = JSON.parse(data); } catch (_) { continue; }
+          onEvent(ev);
+        }
+      };
+      try {
+        if (resp.body && resp.body.getReader) {
+          const reader = resp.body.getReader();
+          const dec = new TextDecoder();
+          for (;;) {
+            const { value, done: end } = await reader.read();
+            if (end) break;
+            feed(dec.decode(value, { stream: true }));
+          }
+          feed(dec.decode() + '\n');
+        } else {
+          feed((await resp.text()) + '\n');
+        }
+      } catch (e) {
+        if (e && e.kind) throw e;
+        const err = new Error('the connection dropped part-way through the answer');
+        err.kind = 'network'; err.retryable = true; throw err;
+      }
+      if (!done) {
+        const err = new Error('the connection dropped part-way through the answer');
+        err.kind = 'network'; err.retryable = true; throw err;
+      }
+      return { text: text.trim(), stopReason };
+    };
+
     // Single point for Anthropic requests. Throws errors tagged with a `kind`
     // so failures can be told apart: network vs HTTP status vs bad response.
     const anthropicCall = async (messages, apiKey, maxTokens) => {
       if (!apiKey) { const e = new Error('NO_API_KEY'); e.kind = 'no_key'; throw e; }
-      let resp;
+      aiProgress.start();
       try {
-        resp = await fetch(ANTHROPIC_URL, {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "x-api-key": apiKey,
-            "anthropic-version": "2023-06-01",
-            "anthropic-dangerous-direct-browser-access": "true"
-          },
-          // The model thinks by default, and max_tokens caps thinking + reply together,
-          // so the callers' token budgets are sized for both. Adaptive thinking is
-          // what fixes the macro arithmetic; medium effort trades a little speed for care. If
-          // estimates drift, raise effort before changing anything else.
-          body: JSON.stringify({
-            model: currentModel(),
-            max_tokens: Math.round(maxTokens * AI_EFFORTS.find(x => x.id === currentEffort()).scale),
-            output_config: { effort: currentEffort() },
-            messages
-          })
-        });
-      } catch (netErr) {
-        // fetch only rejects on network-level failure (offline, DNS, CORS block)
-        const e = new Error(netErr && netErr.message ? netErr.message : 'network request failed');
-        e.kind = 'network';
-        throw e;
-      }
-      if (!resp.ok) {
-        let bodyText = '';
-        try { bodyText = await resp.text(); } catch (_) {}
-        let apiMsg = '';
-        try { const j = JSON.parse(bodyText); apiMsg = (j && j.error && j.error.message) || j.message || ''; } catch (_) {}
-        const e = new Error(apiMsg || `HTTP ${resp.status}`);
-        e.kind = 'http';
-        e.status = resp.status;
-        e.body = bodyText.slice(0, 300);
-        throw e;
-      }
-      let result;
-      try { result = await resp.json(); }
-      catch (_) { const e = new Error('service returned a non-JSON response'); e.kind = 'bad_response'; throw e; }
-      const text = (result.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
-      // Name the two stop reasons that otherwise look like a garbled reply.
-      if (result.stop_reason === 'max_tokens') {
-        const e = new Error('the AI ran out of room before finishing its answer (try a lower reasoning effort, or tell me)');
-        e.kind = 'bad_response'; e.retryable = true; e.body = text.slice(-300); throw e;
-      }
-      if (result.stop_reason === 'refusal') {
-        const e = new Error('the AI declined to answer this one'); e.kind = 'bad_response'; throw e;
-      }
-      return text;
+        let resp;
+        try {
+          resp = await fetch(ANTHROPIC_URL, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "x-api-key": apiKey,
+              "anthropic-version": "2023-06-01",
+              "anthropic-dangerous-direct-browser-access": "true"
+            },
+            // The model thinks by default, and max_tokens caps thinking + reply together,
+            // so the callers' token budgets are sized for both. Adaptive thinking is
+            // what fixes the macro arithmetic; medium effort trades a little speed for care. If
+            // estimates drift, raise effort before changing anything else.
+            body: JSON.stringify({
+              model: currentModel(),
+              max_tokens: Math.round(maxTokens * AI_EFFORTS.find(x => x.id === currentEffort()).scale),
+              output_config: { effort: currentEffort() },
+              stream: true,
+              messages
+            })
+          });
+        } catch (netErr) {
+          // fetch only rejects on network-level failure (offline, DNS, CORS block)
+          const e = new Error(netErr && netErr.message ? netErr.message : 'network request failed');
+          e.kind = 'network';
+          throw e;
+        }
+        if (!resp.ok) {
+          let bodyText = '';
+          try { bodyText = await resp.text(); } catch (_) {}
+          let apiMsg = '';
+          try { const j = JSON.parse(bodyText); apiMsg = (j && j.error && j.error.message) || j.message || ''; } catch (_) {}
+          const e = new Error(apiMsg || `HTTP ${resp.status}`);
+          e.kind = 'http';
+          e.status = resp.status;
+          e.body = bodyText.slice(0, 300);
+          throw e;
+        }
+        let text, stopReason;
+        const ctype = (resp.headers && resp.headers.get && resp.headers.get('content-type')) || '';
+        if (/application\/json/i.test(ctype)) {
+          // Not a stream after all (a proxy, or a service that ignored the flag).
+          let result;
+          try { result = await resp.json(); }
+          catch (_) { const e = new Error('service returned a non-JSON response'); e.kind = 'bad_response'; throw e; }
+          text = (result.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
+          stopReason = result.stop_reason;
+        } else {
+          ({ text, stopReason } = await readAnthropicStream(resp));
+        }
+        // Name the two stop reasons that otherwise look like a garbled reply.
+        if (stopReason === 'max_tokens') {
+          const e = new Error('the AI ran out of room before finishing its answer (try a lower reasoning effort, or tell me)');
+          e.kind = 'bad_response'; e.retryable = true; e.body = text.slice(-300); throw e;
+        }
+        if (stopReason === 'refusal') {
+          const e = new Error('the AI declined to answer this one'); e.kind = 'bad_response'; throw e;
+        }
+        return text;
+      } finally { aiProgress.end(); }
     };
 
     // Parse a JSON object out of the model's text reply. Throws kind:'bad_response'
@@ -1198,7 +1314,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2026-11-25e-notes-four-macros';
+    const BUILD_VERSION = '2026-12-08a-speed-pass';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -1399,6 +1515,77 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
+    // The page is served from the cache and refreshed behind the scenes (see
+    // app/sw.js), so a new build arrives while the old one is on screen. This
+    // bar says so and offers a reload. Without a tap, the next open has it.
+    const waitingBuild = async () => {
+      try {
+        if (!('caches' in window)) return null;
+        const r = await caches.match('./index.html');
+        if (!r) return null;
+        const m = (await r.text()).match(/<meta name="macro-build" content="([^"]*)"/);
+        return m && m[1] && m[1] !== 'dev' && m[1] !== BUILD_VERSION ? m[1] : null;
+      } catch (_) { return null; }
+    };
+    const askRefresh = () => new Promise((res) => {
+      try {
+        const sw = navigator.serviceWorker && navigator.serviceWorker.controller;
+        if (!sw) return res(null);
+        const ch = new MessageChannel();
+        const t = setTimeout(() => res(null), 20000);
+        ch.port1.onmessage = () => { clearTimeout(t); res(true); };
+        sw.postMessage({ type: 'macro-refresh' }, [ch.port2]);
+      } catch (_) { res(null); }
+    });
+    function UpdateBar() {
+      const [build, setBuild] = useState(null);
+      useEffect(() => {
+        if (!('serviceWorker' in navigator)) return;
+        let alive = true, lastAsk = Date.now();
+        const check = async () => { const b = await waitingBuild(); if (alive && b) setBuild(b); };
+        const onMsg = (e) => { if (e.data && e.data.type === 'macro-update') check(); };
+        // Back from the background: the installed app can stay alive for days,
+        // so this is where most updates are noticed. At most every 10 minutes.
+        const onVis = async () => {
+          if (document.visibilityState !== 'visible') return;
+          if (Date.now() - lastAsk < 10 * 60 * 1000) { check(); return; }
+          lastAsk = Date.now();
+          await askRefresh();
+          check();
+        };
+        navigator.serviceWorker.addEventListener('message', onMsg);
+        document.addEventListener('visibilitychange', onVis);
+        const t1 = setTimeout(check, 4000), t2 = setTimeout(check, 20000);
+        return () => {
+          alive = false; clearTimeout(t1); clearTimeout(t2);
+          navigator.serviceWorker.removeEventListener('message', onMsg);
+          document.removeEventListener('visibilitychange', onVis);
+        };
+      }, []);
+      if (!build) return null;
+      return (
+        <div style={{
+          position: 'fixed', left: 0, right: 0, bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))',
+          display: 'flex', justifyContent: 'center', zIndex: 40, pointerEvents: 'none'
+        }}>
+          <div style={{
+            pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 12,
+            background: C.ink, color: C.bg, borderRadius: 999, padding: '8px 8px 8px 16px',
+            fontSize: 13, boxShadow: '0 6px 20px rgba(27,24,21,0.25)'
+          }}>
+            <span>Update ready</span>
+            <button onClick={() => window.location.reload()} style={{
+              border: 'none', borderRadius: 999, background: C.accent, color: '#fff',
+              padding: '7px 14px', fontSize: 13, fontWeight: 600, fontFamily: fonts.body
+            }}>Reload</button>
+            <button onClick={() => setBuild(null)} aria-label="Later" style={{
+              border: 'none', background: 'transparent', color: C.inkSoft, padding: '4px 8px 4px 0', fontSize: 18, lineHeight: 1
+            }}>×</button>
+          </div>
+        </div>
+      );
+    }
+
     function PhotoRecoveryBanner({ beacon, onPick, onDismiss }) {
       const isLabel = beacon?.extra?.source?.startsWith('label');
       // Detect if running as installed standalone PWA
@@ -1454,25 +1641,24 @@ Return ONLY a JSON object (no markdown, no preamble):
       // The day the Today tab is showing. Arrows step it; + logs to it.
       const [viewDate, setViewDate] = useState(todayStr());
 
-      const [profile, setProfile] = useState(null);
-      const [targets, setTargets] = useState(null);
-      const [weights, setWeights] = useState([]);
-      const [logs, setLogs] = useState({});
-      const [favourites, setFavourites] = useState([]);
-      const [apiKey, setApiKey] = useState('');
-
-      // Load on mount
-      useEffect(() => {
-        setProfile(S.get('profile'));
-        setTargets(S.get('targets'));
-        setWeights(S.get('weights') || []);
-        setApiKey(S.get('api_key') || '');
-        setFavourites(S.get('favourites') || []);
+      // Storage is read in the first render, not in an effect after it. With
+      // the effect, the first paint had no profile, so the app drew the
+      // onboarding screen for a frame and then drew everything again.
+      const [profile, setProfile] = useState(() => S.get('profile'));
+      const [targets, setTargets] = useState(() => S.get('targets'));
+      const [weights, setWeights] = useState(() => S.get('weights') || []);
+      const [logs, setLogs] = useState(() => {
         const logsObj = {};
         for (const k of S.keys('log:')) {
-          logsObj[k.replace('log:', '')] = S.get(k);
+          const v = S.get(k);
+          if (Array.isArray(v)) logsObj[k.slice(4)] = v;
         }
-        setLogs(logsObj);
+        return logsObj;
+      });
+      const [favourites, setFavourites] = useState(() => S.get('favourites') || []);
+      const [apiKey, setApiKey] = useState(() => S.get('api_key') || '');
+
+      useEffect(() => {
 
         // Photo recovery: if a beacon is set with native-camera source, the
         // WebView may have been killed during the camera intent. The photo
@@ -1682,6 +1868,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           </div>
 
           <TabBar view={view} setView={setView} onAdd={() => { setAddInitialTab('photo'); setAddOpen(true); }} />
+          <UpdateBar/>
 
           {pendingPhotoRecovery && (
             <PhotoRecoveryBanner
@@ -2065,9 +2252,22 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [tab, setTab] = useState(initialTab || 'photo');
       const [logDate, setLogDate] = useState(initialDate || todayStr());
       const wrappedSave = (entry) => onSave({ ...entry, date: logDate });
+      // While a photo is being analysed or an estimate is waiting to be saved,
+      // a stray tap on the dimmed background must not throw it away. The X
+      // still closes the sheet.
+      const [hold, setHold] = useState(false);
+      // Open the connection to the AI service while the camera is still being
+      // aimed, so the request does not pay for the handshake.
+      useEffect(() => {
+        if (!apiKey) return;
+        const l = document.createElement('link');
+        l.rel = 'preconnect'; l.href = 'https://api.anthropic.com'; l.crossOrigin = 'anonymous';
+        document.head.appendChild(l);
+        return () => { try { l.remove(); } catch (_) {} };
+      }, []);
 
       return (
-        <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(27,24,21,0.4)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 50 }}>
+        <div onClick={() => { if (!hold) onClose(); }} style={{ position: 'fixed', inset: 0, background: 'rgba(27,24,21,0.4)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 50 }}>
           <div onClick={(e) => e.stopPropagation()} style={{
             background: C.bg, width: '100%', maxWidth: 600,
             borderRadius: '20px 20px 0 0', padding: '12px 18px 28px',
@@ -2111,9 +2311,9 @@ Return ONLY a JSON object (no markdown, no preamble):
                 }}>{o.l}</button>
               ))}
             </div>
-            {tab === 'photo' && <PhotoTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="food"/>}
-            {tab === 'label' && <PhotoTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="label"/>}
-            {tab === 'manual' && <ManualTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey}/>}
+            {tab === 'photo' && <PhotoTab key="photo" onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="food" onHold={setHold}/>}
+            {tab === 'label' && <PhotoTab key="label" onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="label" onHold={setHold}/>}
+            {tab === 'manual' && <ManualTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} onHold={setHold}/>}
             {tab === 'saved' && <SavedTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} favourites={favourites} logs={logs} onRemoveFavourite={onRemoveFavourite} onUpsertFavourite={onUpsertFavourite}/>}
           </div>
         </div>
@@ -3190,7 +3390,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function PhotoTab({ onSave, apiKey, onSetApiKey, initialFile, fixedMode }) {
+    function PhotoTab({ onSave, apiKey, onSetApiKey, initialFile, fixedMode, onHold }) {
       const [mode, setMode] = useState(fixedMode || 'food');
       const [preview, setPreview] = useState(null);
       const [visionData, setVisionData] = useState(null);
@@ -3211,6 +3411,7 @@ Return ONLY a JSON object (no markdown, no preamble):
 
       const fileRef = useRef();
       const [cameraOpen, setCameraOpen] = useState(false);
+      useEffect(() => { if (onHold) onHold(!!preview); return () => { if (onHold) onHold(false); }; }, [!!preview]);
 
       const reset = () => {
         setPreview(null); setVisionData(null); setErr(null);
@@ -3239,11 +3440,15 @@ Return ONLY a JSON object (no markdown, no preamble):
           const vd = await compressForVision(f);
           setVisionData(vd);
           setPreview(vd);
+          URL.revokeObjectURL(previewUrl);
           // Copy kept with the entry, for History, Edit and re-analysis after an
           // edit. 384 px at 0.8 is about 25 KB: sharp on a phone screen, and
           // about 2.5x the old 256 px at 0.7, which looked mushy.
-          try { setThumb(await compressImageToDataURL(f, 384, 0.8)); } catch (_) { setThumb(null); }
-          URL.revokeObjectURL(previewUrl);
+          // Made from the 1600 px vision image, not the camera original, and
+          // not awaited: decoding a 12 MP original a second time held the AI
+          // request back by up to a second on the phone for no benefit.
+          setThumb(null);
+          dataUrlToBlob(vd).then(b => compressImageToDataURL(b, 384, 0.8)).then(setThumb).catch(() => setThumb(null));
 
           if (useMode === 'label') {
             const r = await analyseLabelImage(vd, apiKey);
@@ -3295,6 +3500,8 @@ Return ONLY a JSON object (no markdown, no preamble):
           setResult({
             name: r.name || 'Food',
             portion: r.portion_estimate || '',
+            portionVisual: r.portion_visual || '',
+            items: normaliseItems(r.items),
             calories: num(r.calories), protein: num(r.protein_g),
             carbs: num(r.carbs_g), fat: num(r.fat_g),
             confidence: r.confidence || 'medium', notes: r.notes || '',
@@ -3452,9 +3659,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             <div>
               <ZoomablePreview src={preview} maxHeight={(result || label) ? (mode === 'label' ? 150 : 140) : (mode === 'label' ? 300 : 240)}/>
               {loading && (
-                <div style={loadingBox}><IconLoader size={18}/><span>
-                  {mode === 'label' ? 'Reading the label...' : (refineOpen ? 'Refining estimate...' : 'Analysing your food...')}
-                </span></div>
+                <AiStatus label={mode === 'label' ? 'Reading the label' : (corrections.length || result ? 'Refining the estimate' : 'Analysing your food')}/>
               )}
               {err === 'NO_KEY' ? (
                 <ApiKeyPrompt onSet={onSetApiKey}/>
@@ -3633,20 +3838,28 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function ManualTab({ onSave, apiKey, onSetApiKey }) {
+    function ManualTab({ onSave, apiKey, onSetApiKey, onHold }) {
       const [description, setDescription] = useState('');
       const [loading, setLoading] = useState(false);
       const [err, setErr] = useState(null);
       const [result, setResult] = useState(null);
       const [manualMode, setManualMode] = useState(false);
       const [m, setM] = useState({ name: '', calories: '', protein: '', carbs: '', fat: '' });
+      useEffect(() => { if (onHold) onHold(!!(result || loading)); return () => { if (onHold) onHold(false); }; }, [!!(result || loading)]);
 
+      // Every detail added so far. A second correction used to replace the
+      // first, so the estimate silently lost what had already been fixed.
+      const [extras, setExtras] = useState([]);
       const estimate = async (extraInput) => {
-        const input = extraInput ? `${description}\n\nAdditional info: ${extraInput}` : description;
+        const all = extraInput ? [...extras, extraInput.trim()] : [];
+        const input = all.length
+          ? `${description}\n\nAdditional info from the user (apply all of it; a later line wins over an earlier one):\n${all.map((x, i) => `${i + 1}. ${x}`).join('\n')}`
+          : description;
         if (!input.trim()) return;
         setErr(null); setLoading(true);
         try {
           const r = await analyseFoodDescription(input, apiKey);
+          setExtras(all);
           setResult({
             name: r.name || description,
             portion: r.portion_estimate || '',
@@ -3710,7 +3923,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                 {loading ? 'Estimating...' : 'Estimate macros'}
               </button>
               {loading && (
-                <div style={{ ...loadingBox, marginTop: 12 }}><IconLoader size={18}/><span>Claude is calculating...</span></div>
+                <AiStatus label="Estimating" style={{ marginTop: 12 }}/>
               )}
               {err === 'NO_KEY' ? (
                 <div style={{ marginTop: 12 }}><ApiKeyPrompt onSet={onSetApiKey}/></div>
@@ -3728,7 +3941,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               onSetApiKey={onSetApiKey}
               onSave={() => onSave({...result, source: 'describe'})}
               onRefine={(extra) => estimate(extra)}
-              onReset={() => { setResult(null); setErr(null); }}
+              onReset={() => { setResult(null); setErr(null); setExtras([]); }}
             />
           )}
         </div>
@@ -3761,7 +3974,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           />
 
           {loading && (
-            <div style={{ ...loadingBox, marginTop: 10 }}><IconLoader size={18}/><span>Refining...</span></div>
+            <AiStatus label="Refining the estimate" style={{ marginTop: 10 }}/>
           )}
           {err === 'NO_KEY' ? (
             <div style={{ marginTop: 10 }}><ApiKeyPrompt onSet={onSetApiKey}/></div>
@@ -4367,21 +4580,46 @@ Return ONLY a JSON object (no markdown, no preamble):
       // there: the same average the weight chart draws. Needs two or more
       // weigh-ins in that week, else null, because a single reading is too
       // noisy to anchor an energy-balance window.
-      const avgWeightAt = (ts) => {
-        const pts = sorted.filter(w => { const wt = new Date(w.date + 'T00:00:00').getTime(); return wt <= ts && wt > ts - 7 * 86400000; });
-        if (pts.length < 2) return null;
-        return pts.reduce((s, w) => s + w.kg, 0) / pts.length;
+      // Each weigh-in's timestamp is worked out once. Parsing the date inside
+      // every window test made the Trends tab do several hundred thousand date
+      // parses on a long history, which is what made it slow to open.
+      const wts = useMemo(() => sorted.map(w => new Date(w.date + 'T00:00:00').getTime()), [sorted]);
+      // Index of the first weigh-in later than ts (binary search; wts ascends).
+      const upperIdx = (ts) => {
+        let lo = 0, hi = wts.length;
+        while (lo < hi) { const mid = (lo + hi) >> 1; if (wts[mid] <= ts) lo = mid + 1; else hi = mid; }
+        return lo;
       };
+      // Mean of the weigh-ins in (ts - 7 days, ts], and how many there were.
+      const weekAt = (ts) => {
+        const end = upperIdx(ts);
+        let start = end;
+        while (start > 0 && wts[start - 1] > ts - 7 * 86400000) start--;
+        let sum = 0;
+        for (let i = start; i < end; i++) sum += sorted[i].kg; // oldest first, as before
+        const n = end - start;
+        return { n, avg: n ? sum / n : null };
+      };
+      const avgWeightAt = (ts) => {
+        const w = weekAt(ts);
+        return w.n < 2 ? null : w.avg;
+      };
+      // Calories logged per day, summed once for every calculation below.
+      const dayKcal = useMemo(() => {
+        const m = {};
+        for (const k of Object.keys(logs)) {
+          const c = (logs[k] || []).reduce((a, e) => a + num(e.calories), 0);
+          if (c > 0) m[k] = c;
+        }
+        return m;
+      }, [logs]);
 
       const chartData = useMemo(() => {
         if (sorted.length === 0) return [];
-        const tsOfW = (x) => new Date(x.date + 'T00:00:00').getTime();
-        return sorted.map((w) => {
+        return sorted.map((w, i) => {
           // Average over the 7 calendar days ending at this weigh-in, not over
           // the 7 preceding entries. Same fix as the headline figure above.
-          const t = tsOfW(w);
-          const pts = sorted.filter(x => { const xt = tsOfW(x); return xt <= t && xt > t - 7 * 86400000; });
-          const avg = pts.reduce((s, x) => s + x.kg, 0) / pts.length;
+          const avg = weekAt(wts[i]).avg;
           return {
             date: w.date,
             label: new Date(w.date + 'T00:00:00').toLocaleDateString('en-AU', { day: 'numeric', month: 'short' }),
@@ -4389,7 +4627,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             avg: parseFloat(avg.toFixed(2))
           };
         });
-      }, [sorted]);
+      }, [sorted, wts]);
 
       // Rolling averages over CALENDAR days, not over weigh-in count. Slicing
       // the last 7 entries silently became "the last 7 weigh-ins", which spans
@@ -4447,15 +4685,13 @@ Return ONLY a JSON object (no markdown, no preamble):
           // weigh-in has not shown up in that weigh-in yet. Including it counted
           // one day too many, which is what produced "15/14 days".
           let totalCal = 0, daysLogged = 0;
+          // Local date keys. toISOString() gave the UTC date, which in Australia
+          // is the day before, so this window used to sit one day early.
           for (let d = new Date(firstDate); d < lastDate; d.setDate(d.getDate() + 1)) {
-            const dStr = d.toISOString().split('T')[0];
-            const dayLogs = logs[dStr];
-            if (dayLogs && dayLogs.length > 0) {
-              const dayCal = dayLogs.reduce((s, e) => s + num(e.calories), 0);
-              if (dayCal > 0) {
-                totalCal += dayCal;
-                daysLogged++;
-              }
+            const dayCal = dayKcal[dateStr(d)];
+            if (dayCal > 0) {
+              totalCal += dayCal;
+              daysLogged++;
             }
           }
 
@@ -4506,7 +4742,7 @@ Return ONLY a JSON object (no markdown, no preamble):
         else if (longest.daysSpan >= 28 && longest.daysLogged >= 14) confidence = 'medium';
 
         return { combined, windows, confidence };
-      }, [sorted, logs]);
+      }, [sorted, wts, dayKcal]);
 
       // Daily totals plus a rolling average, built the same way for any macro.
       // A 7-day window left the line too spiky to read a trend off, so the
@@ -4561,7 +4797,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             const a = new Date(t - TDEE_WINDOW * 86400000), b = new Date(t);
             let total = 0, days = 0;
             for (const d = new Date(a); d < b; d.setDate(d.getDate() + 1)) {
-              const cal = (logs[dateStr(d)] || []).reduce((s, e) => s + num(e.calories), 0);
+              const cal = dayKcal[dateStr(d)];
               if (cal > 0) { total += cal; days++; }
             }
             if (days >= TDEE_WINDOW * 0.6) {
@@ -4581,7 +4817,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           const avg = win.length >= 5 ? Math.round(win.reduce((s, x) => s + x.val, 0) / win.length) : null;
           return { ...p, avg };
         });
-      }, [sorted, logs]);
+      }, [sorted, wts, dayKcal]);
 
       // Shared x-axis window for both charts, driven by the range selector.
       const domain = useMemo(() => {
@@ -5615,6 +5851,33 @@ Return ONLY a JSON object (no markdown, no preamble):
             {right}
           </button>
           {open && children}
+        </div>
+      );
+    }
+
+    // The waiting line for an AI request: what is being done, which stage the
+    // request is at, and how long it has been. A wait with a stage and a clock
+    // reads as progress; a bare spinner for 20 seconds reads as stuck.
+    function AiStatus({ label, style }) {
+      const [st, setSt] = useState(aiProgress.get());
+      const [, tick] = useState(0);
+      useEffect(() => aiProgress.subscribe(setSt), []);
+      useEffect(() => {
+        if (!st) return;
+        const id = setInterval(() => tick(n => n + 1), 1000);
+        return () => clearInterval(id);
+      }, [!!st]);
+      const secs = st ? Math.max(0, Math.round((Date.now() - st.since) / 1000)) : 0;
+      const stage = !st ? 'Getting ready' : st.stage === 'sending' ? 'Sending' : st.stage === 'writing' ? 'Writing the answer' : 'Working it out';
+      return (
+        <div style={{ ...loadingBox, ...style }} role="status" aria-live="polite">
+          <IconLoader size={18}/>
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ color: C.ink }}>{label}</div>
+            <div className="num" style={{ fontSize: 12, color: C.inkSoft, marginTop: 2, fontFamily: fonts.body }}>
+              {stage}{st && secs >= 2 ? ` · ${secs}s` : ''}
+            </div>
+          </div>
         </div>
       );
     }
