@@ -99,7 +99,7 @@ Three changes remove wait from the photo flow without a change to what the model
 - The add sheet opens a connection to `api.anthropic.com` (`preconnect`) while the camera is open.
 - The add sheet ignores a tap on the dimmed background while a photo, a request or an estimate that is not saved is on screen. The X still closes it.
 
-Not done, and Julian's decision: label reads at `low` effort, and fast mode (`speed: "fast"`, about twice the price). The model, the effort and the prompts did not change in this pass, and none of this was timed against the live service, because the key is on the phone.
+Label reads always use `low` effort, whatever the Settings choice is (Julian, 2026-12-08). A label read copies printed numbers and the code does the maths, so more thinking only added wait. Meal photos and descriptions keep the Settings effort. Julian did not choose fast mode (`speed: "fast"`, about twice the price). None of this was timed against the live service, because the key is on the phone. If label reads start to misread numbers, remove the `'low'` argument in `analyseLabelImage` first.
 
 ## Averages must window on dates, not on entries
 
