@@ -59,6 +59,12 @@ Three external references remain, all deliberate:
 - **`heic2any@0.0.4` from jsdelivr**, loaded lazily and only when a HEIC file is picked. It is version-pinned, which is what makes it safe: the June incident was an *unpinned* dependency, not a CDN as such. Keep the pin.
 - **The App Data relay** (`script.google.com`), called only for Drive sync and never in the boot path. The Google sign-in script is gone.
 
+## Food memory
+
+`food_memory` holds up to 60 corrections: the first estimate, the saved result, and the words of the user. It is in the backup. `foodMemory.learn` runs on save. It keeps nothing when the user accepts the estimate, because a plain AI estimate that goes back into the prompt makes a wrong guess look like a fact. A calorie change of less than 10% does not count.
+
+`foodMemory.prompt` adds the newest 30 corrections, and up to 15 label products with their per-100g figures, to the photo and Describe prompts. Label reads and edit comments do not use it. The model names the line it used in `learned_used`, and the result card shows it. Settings lists each correction with a delete button and an off switch.
+
 ## Repeat meals
 
 `rankMeals` lists each distinct meal by name, most likely first. Recent weeks count more, and so does the same time of day. A meal logged on a later day gives no time of day. The Photo tab of the + sheet shows the first six, and its search covers all meals ever logged.

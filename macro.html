@@ -614,7 +614,7 @@
     // diagnostic keys (the camera lens choice for THIS phone, the error log,
     // the crash beacon), and a blacklist let those ride into Drive and then
     // onto the next phone. Only real tracker state is backed up.
-    const BACKUP_KEYS = ['profile', 'targets', 'weights', 'favourites', 'drive_last_sync'];
+    const BACKUP_KEYS = ['profile', 'targets', 'weights', 'favourites', 'food_memory', 'drive_last_sync'];
     const isBackupKey = (k) => BACKUP_KEYS.includes(k) || k.startsWith('log:');
 
     const backupPayload = () => {
@@ -1109,7 +1109,7 @@ How to use these:
 - If two corrections conflict, the later one (higher number) takes priority.
 - Corrections override your visual interpretation wherever they conflict with it. Otherwise keep what you saw.
 
-` : ''}IF UNCERTAIN:
+` : ''}${foodMemory.prompt()}IF UNCERTAIN:
 - If you can't confidently identify the food, or critical info is missing (cooking method, ingredients, hidden sauces), include up to 3 brief questions in the "questions" array.
 - Still provide your best estimate based on what you can see.
 - Leave "questions" empty when confident.
@@ -1144,7 +1144,8 @@ Return ONLY a JSON object (no markdown fences, no preamble) with this shape:
   "fat_g": <integer>,
   "confidence": "low" | "medium" | "high",
   "notes": "the reasoning behind the numbers and any caveats (see WRITING notes)",
-  "questions": ["question 1", "question 2"]
+  "questions": ["question 1", "question 2"],
+  "learned_used": "the past correction or product you used, or an empty string"
 }`,
       key);
 
@@ -1249,7 +1250,7 @@ If the description includes an explicit amount (grams, mL, cups, "large", "mediu
 
 Be realistic and grounded. If the food is ambiguous (e.g. "sandwich" with no detail), use sensible Australian defaults (e.g. ham and salad on white sourdough) and consider asking a clarifying question.
 
-IF UNCERTAIN:
+${foodMemory.prompt()}IF UNCERTAIN:
 - If critical info is missing (size, cooking method, key ingredients), include up to 3 brief questions in "questions" array.
 - Still provide your best estimate.
 - Leave "questions" empty when confident.
@@ -1283,7 +1284,8 @@ Return ONLY a JSON object (no markdown, no preamble):
   "fat_g": <integer>,
   "confidence": "low" | "medium" | "high",
   "notes": "the reasoning behind the numbers and any caveats (see WRITING notes)",
-  "questions": ["question 1", "question 2"]
+  "questions": ["question 1", "question 2"],
+  "learned_used": "the past correction or product you used, or an empty string"
 }`,
       key);
 
@@ -1341,6 +1343,61 @@ Return ONLY a JSON object (no markdown, no preamble):
         meals.set(key, { ...m, item: f, fav: true, score: m.score + 0.3 });
       }
       return [...meals.values()].sort((a, b) => b.score - a.score);
+    };
+
+    // ====================== FOOD MEMORY ======================
+    // What the user has corrected, kept so the next estimate starts from it.
+    // Only what the user said or changed is kept, never a plain AI estimate:
+    // feeding those back would make one wrong guess look like a fact.
+    const MEMORY_KEY = 'food_memory';
+    const MEMORY_MAX = 60;
+    const foodMemory = {
+      list: () => { const l = S.get(MEMORY_KEY); return Array.isArray(l) ? l : []; },
+      on: () => S.get('food_memory_off') !== true,
+      setOn: (v) => S.set('food_memory_off', !v),
+      remove: (id) => S.set(MEMORY_KEY, foodMemory.list().filter(m => m.id !== id)),
+      // `was` is the estimate as Claude first gave it, `now` is what was saved,
+      // `said` is any correction in the user's words. Does nothing if they agree.
+      learn: (was, now, said = []) => {
+        try {
+          const cals = [num(was.calories), num(now.calories)];
+          const figures = cals[0] > 0 && Math.abs(cals[1] - cals[0]) / cals[0] >= 0.1;
+          const renamed = mealKey(was) !== mealKey(now);
+          const words = said.map(x => String(x).trim()).filter(Boolean).map(x => x.slice(0, 240));
+          if (!words.length && !figures && !renamed) return;
+          const brief = (x) => ({ name: String(x.name || '').slice(0, 80), portion: portionLines(x.portion).join('; ').slice(0, 160), calories: Math.round(num(x.calories)) });
+          const m = { id: uid(), ts: Date.now(), was: brief(was), now: brief(now), said: words };
+          // A newer correction of the same food in the same way replaces the older one.
+          const same = (o) => mealKey(o.was) === mealKey(m.was) && mealKey(o.now) === mealKey(m.now) && (o.said || []).join('|') === words.join('|');
+          S.set(MEMORY_KEY, [m, ...foodMemory.list().filter(o => !same(o))].slice(0, MEMORY_MAX));
+        } catch (e) { try { logError('food_memory', e, null); } catch (_) {} } // never in the way of a log
+      },
+      // The block added to photo and Describe prompts. '' when there is nothing to say.
+      prompt: () => {
+        if (!foodMemory.on()) return '';
+        const q = (x) => JSON.stringify(x);
+        const fixes = foodMemory.list().slice(0, 30).map(m =>
+          `- Estimated as ${q(m.was.name)} (${m.was.portion || 'no portion'}, ${m.was.calories} kcal).${m.said && m.said.length ? ` The user said: ${m.said.map(q).join(', then ')}.` : ''} Saved as ${q(m.now.name)} (${m.now.portion || 'no portion'}, ${m.now.calories} kcal).`);
+        const logs = {};
+        for (const k of S.keys('log:')) { const v = S.get(k); if (Array.isArray(v)) logs[k.slice(4)] = v; }
+        const packs = rankMeals(logs, []).filter(m => m.item.labelData && m.item.labelData.per_100g && m.item.labelData.per_100g.calories != null).slice(0, 15).map(({ item }) => {
+          const p100 = item.labelData.per_100g;
+          return `- ${q(item.name)}: per 100g ${Math.round(p100.calories)} kcal, P ${p100.protein_g ?? '?'}g, C ${p100.carbs_g ?? '?'}g, F ${p100.fat_g ?? '?'}g.`;
+        });
+        if (!fixes.length && !packs.length) return '';
+        return `WHAT THIS USER HAS TAUGHT YOU:
+${fixes.length ? `Their past corrections, newest first:
+${fixes.join('\n')}
+` : ''}${packs.length ? `Products they eat, with figures read from the pack:
+${packs.join('\n')}
+` : ''}How to use this:
+- Use a line only when this is clearly the same food or product. Most lines will not apply. Never add a food because it is listed here.
+- A correction about what a food is, how it is made, or how heavy the user's usual serve is applies again. A correction about one occasion ("I left half", "two of these today") does not.
+- What you see or are told now wins over anything above.
+- If a line changed your answer, say which in "learned_used", in under 12 words. Otherwise leave it as "".
+
+`;
+      },
     };
 
     // ====================== ICONS ======================
@@ -1584,7 +1641,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2026-12-24d-quick-log';
+    const BUILD_VERSION = '2026-12-24e-food-memory';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -3352,6 +3409,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [commenting, setCommenting] = useState(false);
       const [commentErr, setCommentErr] = useState(null);
       const [commentNote, setCommentNote] = useState(null);
+      const said = useRef([]); // comments applied here, for the food memory
 
       const initialName = useRef(entry.name);
       const initialPortion = useRef(entry.portion || '');
@@ -3375,6 +3433,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           // Keep these as the new baseline so saving doesn't trigger a second recalc
           initialName.current = r.name;
           initialPortion.current = r.portion;
+          said.current.push(comment.trim());
           setComment('');
           setCommentNote(r.note || 'Updated.');
         } catch (e) {
@@ -3410,6 +3469,8 @@ Return ONLY a JSON object (no markdown, no preamble):
         } else if (entry.labelData) {
           merged.labelData = entry.labelData;
         }
+        // Only estimates teach anything. A label or a typed figure was never a guess.
+        if (entry.source === 'photo' || entry.source === 'describe') foodMemory.learn(singlePortion(entry), merged, said.current);
         onSave(merged, newDate);
       };
 
@@ -3855,6 +3916,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [name, setName] = useState('');
 
       const fileRef = useRef();
+      const firstRead = useRef(null); // the first estimate, to compare with what is saved
       const lastFile = useRef(null); // so a failed analysis can be tried again
       const [cameraOpen, setCameraOpen] = useState(false);
       useEffect(() => { if (onHold) onHold(!!preview); return () => { if (onHold) onHold(false); }; }, [!!preview]);
@@ -3916,8 +3978,10 @@ Return ONLY a JSON object (no markdown, no preamble):
               calories: num(r.calories), protein: num(r.protein_g),
               carbs: num(r.carbs_g), fat: num(r.fat_g),
               confidence: r.confidence || 'medium', notes: r.notes || '',
-              questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : []
+              questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : [],
+              learnedUsed: typeof r.learned_used === 'string' ? r.learned_used.trim() : ''
             });
+            firstRead.current = { name: r.name || 'Food', portion: r.portion_estimate || '', calories: num(r.calories) };
           }
           beaconPhotoEnd();
         } catch (e) {
@@ -3955,7 +4019,8 @@ Return ONLY a JSON object (no markdown, no preamble):
             calories: num(r.calories), protein: num(r.protein_g),
             carbs: num(r.carbs_g), fat: num(r.fat_g),
             confidence: r.confidence || 'medium', notes: r.notes || '',
-            questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : []
+            questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : [],
+            learnedUsed: typeof r.learned_used === 'string' ? r.learned_used.trim() : ''
           });
           setCorrections(corrList);
           return true;
@@ -4230,7 +4295,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                         {result.notes && <div style={{marginTop: 4, color: C.inkSoft, fontStyle: 'italic'}}>{result.notes}</div>}
                       </div>
                     )}
-                    onSave={() => onSave({...result, imageData: thumb || undefined, source: 'photo'})}
+                    onSave={() => { if (firstRead.current) foodMemory.learn(firstRead.current, result, corrections); onSave({...result, imageData: thumb || undefined, source: 'photo'}); }}
                     showPortion/>
 
                   {corrections.length > 0 && (
@@ -4323,6 +4388,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       // Every detail added so far. A second correction used to replace the
       // first, so the estimate silently lost what had already been fixed.
       const [extras, setExtras] = useState([]);
+      const firstRead = useRef(null); // the first estimate, to compare with what is saved
       const estimate = async (extraInput) => {
         const all = extraInput ? [...extras, extraInput.trim()] : [];
         const input = all.length
@@ -4333,6 +4399,7 @@ Return ONLY a JSON object (no markdown, no preamble):
         try {
           const r = await analyseFoodDescription(input, apiKey);
           setExtras(all);
+          if (!all.length) firstRead.current = { name: r.name || description, portion: r.portion_estimate || '', calories: num(r.calories) };
           setResult({
             name: r.name || description,
             portion: r.portion_estimate || '',
@@ -4341,7 +4408,8 @@ Return ONLY a JSON object (no markdown, no preamble):
             calories: num(r.calories), protein: num(r.protein_g),
             carbs: num(r.carbs_g), fat: num(r.fat_g),
             confidence: r.confidence || 'medium', notes: r.notes || '',
-            questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : []
+            questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : [],
+            learnedUsed: typeof r.learned_used === 'string' ? r.learned_used.trim() : ''
           });
           return true;
         } catch (e) {
@@ -4413,7 +4481,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               result={result} setResult={setResult}
               loading={loading} err={err}
               onSetApiKey={onSetApiKey}
-              onSave={() => onSave({...result, source: 'describe'})}
+              onSave={() => { if (firstRead.current) foodMemory.learn(firstRead.current, result, extras); onSave({...result, source: 'describe'}); }}
               onRefine={(extra) => estimate(extra)}
               onReset={() => { setResult(null); setErr(null); setExtras([]); }}
             />
@@ -4548,6 +4616,11 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             )}
             {meta}
+            {result.learnedUsed && (
+              <div style={{ fontSize: 12, color: C.green, marginTop: 8, display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+                <span style={{ flexShrink: 0, marginTop: 1 }}><IconCheck size={13}/></span><span>Learned from you: {result.learnedUsed}</span>
+              </div>
+            )}
             {result.items && result.items.length > 1 && (
               <div style={{ marginTop: 10, borderTop: `1px solid ${C.line}`, paddingTop: 10 }}>
                 <div style={{ fontSize: 11, color: C.inkSoft, textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 6 }}>On the plate</div>
@@ -5769,6 +5842,48 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
+    // Every remembered correction, each with its own delete, so a wrong one does
+    // not keep repeating.
+    function FoodMemoryCard() {
+      const [list, setList] = useState(() => foodMemory.list());
+      const [on, setOn] = useState(() => foodMemory.on());
+      const [all, setAll] = useState(false);
+      const shown = all ? list : list.slice(0, 5);
+      return (
+        <div style={cardStyle}>
+          <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 12, lineHeight: 1.5 }}>
+            When you correct an estimate, Macro remembers it and uses it the next time it sees the same food. It also uses the figures from labels you have scanned.
+          </div>
+          <Pills value={on ? 'on' : 'off'} onChange={(v) => { foodMemory.setOn(v === 'on'); setOn(v === 'on'); }}
+            options={[{ v: 'on', l: 'Use in estimates' }, { v: 'off', l: 'Off' }]}/>
+          {list.length === 0 ? (
+            <div style={{ fontSize: 13, color: C.inkSoft, marginTop: 14 }}>Nothing yet. Correct an estimate and it shows up here.</div>
+          ) : (
+            <div style={{ marginTop: 14 }}>
+              {shown.map(m => (
+                <div key={m.id} style={{ display: 'flex', alignItems: 'center', gap: 10, padding: '10px 0', borderTop: `1px solid ${C.line}` }}>
+                  <div style={{ flex: 1, minWidth: 0, fontSize: 13, lineHeight: 1.45, overflowWrap: 'anywhere' }}>
+                    <div style={{ color: C.ink, fontWeight: 500 }}>{mealKey(m.was) === mealKey(m.now) ? m.now.name : `${m.was.name} is ${m.now.name}`}</div>
+                    {(m.said || []).map((x, i) => <div key={i} style={{ color: C.inkMuted }}>"{x}"</div>)}
+                    <div className="num" style={{ color: C.inkSoft, fontSize: 12 }}>{m.was.calories} kcal became {m.now.calories} kcal</div>
+                  </div>
+                  <ConfirmDelete onConfirm={() => { foodMemory.remove(m.id); setList(foodMemory.list()); }}
+                    ariaLabel="Forget this" style={iconBtnStyle}
+                    armedStyle={{ background: C.red, borderColor: C.red, color: 'white', fontSize: 11, fontWeight: 600 }}
+                    armedChildren="Sure?">
+                    <IconTrash size={14}/>
+                  </ConfirmDelete>
+                </div>
+              ))}
+              {list.length > 5 && (
+                <button onClick={() => setAll(!all)} style={{ ...secondaryBtn, marginTop: 10 }}>{all ? 'Show fewer' : `Show all ${list.length}`}</button>
+              )}
+            </div>
+          )}
+        </div>
+      );
+    }
+
     function StorageCard() {
       const [photos, setPhotos] = useState(null);
       useEffect(() => {
@@ -6023,6 +6138,9 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             )}
           </div>
+
+          <SectionHeader>What Macro has learned</SectionHeader>
+          <FoodMemoryCard/>
 
           <SectionHeader>Backup & data</SectionHeader>
           <div style={cardStyle}>
