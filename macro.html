@@ -1287,6 +1287,62 @@ Return ONLY a JSON object (no markdown, no preamble):
 }`,
       key);
 
+    // ====================== REPEAT MEALS ======================
+    // An entry logged as a half or a double keeps the single portion in `per`, so
+    // the next repeat starts from one portion and not from the half.
+    const singlePortion = (item) => {
+      const { per, id, _date, time, ...rest } = item;
+      return per ? { ...rest, ...per } : rest;
+    };
+    const mealKey = (item) => ((item && item.name) || '').trim().toLowerCase();
+    const portionTimes = (item, n) => {
+      const one = singlePortion(item);
+      // A fresh copy, so a log entry can never change the saved meal.
+      const entry = { ...JSON.parse(JSON.stringify(one)), source: one.source || 'saved' };
+      if (n === 1) return entry;
+      const scale = (v) => Math.round(num(v) * n);
+      const label = n === 0.5 ? '½' : String(n);
+      const lines = portionLines(one.portion);
+      return {
+        ...entry,
+        per: { portion: one.portion, portionVisual: one.portionVisual, items: one.items, calories: one.calories, protein: one.protein, carbs: one.carbs, fat: one.fat },
+        portion: lines.length > 1 ? [`${label} × all of this:`, ...lines].join('\n') : `${label} × ${lines[0] || 'portion'}`,
+        portionVisual: undefined,
+        items: (one.items || []).map(it => ({ ...it, grams: it.grams ? scale(it.grams) : it.grams, portionVisual: '', calories: scale(it.calories), protein: scale(it.protein), carbs: scale(it.carbs), fat: scale(it.fat) })),
+        calories: scale(one.calories), protein: scale(one.protein), carbs: scale(one.carbs), fat: scale(one.fat),
+      };
+    };
+    // Every distinct meal, most likely first. Each time a meal was logged adds to
+    // its score: recent weeks count more, and so does the same time of day, so
+    // breakfast comes first at breakfast time.
+    const rankMeals = (logs, favourites, now = new Date()) => {
+      const hour = now.getHours() + now.getMinutes() / 60;
+      const meals = new Map();
+      for (const [date, entries] of Object.entries(logs)) {
+        const days = Math.max(0, (now - new Date(date + 'T12:00:00')) / 86400000);
+        for (const e of entries || []) {
+          const key = mealKey(e);
+          if (!key || e.pending) continue;
+          const m = meals.get(key) || { item: e, date, score: 0 };
+          let near = 0;
+          // A meal logged on a later day has no useful time of its own.
+          if (e.time && dateStr(new Date(e.time)) === date) {
+            const t = new Date(e.time); const gap = Math.abs(t.getHours() + t.getMinutes() / 60 - hour);
+            near = Math.exp(-Math.pow(Math.min(gap, 24 - gap) / 2, 2));
+          }
+          m.score += Math.exp(-days / 21) * (0.5 + 2 * near);
+          if (date > m.date || (date === m.date && (e.time || 0) >= (m.item.time || 0))) { m.item = e; m.date = date; }
+          meals.set(key, m);
+        }
+      }
+      for (const f of favourites) {
+        const key = mealKey(f); if (!key) continue;
+        const m = meals.get(key) || { score: 0 };
+        meals.set(key, { ...m, item: f, fav: true, score: m.score + 0.3 });
+      }
+      return [...meals.values()].sort((a, b) => b.score - a.score);
+    };
+
     // ====================== ICONS ======================
     const SvgBase = (props) => ({
       width: props.size || 18, height: props.size || 18,
@@ -1528,7 +1584,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2026-12-24c-photo-storage';
+    const BUILD_VERSION = '2026-12-24d-quick-log';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -1946,7 +2002,15 @@ Return ONLY a JSON object (no markdown, no preamble):
         const cleanEntry = { ...await photoStore.externalise(entry) };
         delete cleanEntry.date;
         const existing = logsRef.current[date] || [];
-        saveLog(date, [...existing, { ...cleanEntry, id: uid(), time: Date.now() }]);
+        const id = uid();
+        return saveLog(date, [...existing, { ...cleanEntry, id, time: Date.now() }]) ? { date, id } : null;
+      };
+      // A one-tap repeat. The bar that follows is the way back from a wrong tap.
+      const [added, setAdded] = useState(null);
+      const quickAdd = async (item, n, date) => {
+        const entry = portionTimes(item, n);
+        const at = await addEntry({ ...entry, date });
+        if (at) setAdded({ ...at, name: entry.name, calories: entry.calories });
       };
 
       const deleteEntry = (date, id) => {
@@ -1959,6 +2023,8 @@ Return ONLY a JSON object (no markdown, no preamble):
         const entry = day.find(e => e.id === id);
         if (!entry) return;
         const updated = { ...entry, ...updates };
+        // Once the figures or the portion are edited, the old single portion is wrong.
+        if (['name', 'portion', 'calories', 'protein', 'carbs', 'fat'].some(k => updated[k] !== entry[k])) delete updated.per;
         const targetDate = newDate || originalDate;
         if (targetDate === originalDate) {
           saveLog(originalDate, day.map(e => e.id === id ? updated : e));
@@ -2012,7 +2078,8 @@ Return ONLY a JSON object (no markdown, no preamble):
         return () => clearTimeout(t);
       }, []);
 
-      const toggleFavourite = (entry) => {
+      const toggleFavourite = (logged) => {
+        const entry = singlePortion(logged);
         // Match by name (case-insensitive trim)
         const key = (entry.name || '').trim().toLowerCase();
         const idx = favourites.findIndex(f => (f.name || '').trim().toLowerCase() === key);
@@ -2183,6 +2250,10 @@ Return ONLY a JSON object (no markdown, no preamble):
               e.target.value = '';
             }}/>
 
+          {added && !addOpen && !editEntry && (
+            <AddedBar key={added.id} added={added} onDone={() => setAdded(null)}
+              onUndo={() => { deleteEntry(added.date, added.id); setAdded(null); }}/>
+          )}
           {addOpen && (
             <AddSheet
               apiKey={apiKey}
@@ -2193,6 +2264,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               initialDate={view === 'today' ? viewDate : today}
               onClose={() => { setAddOpen(false); setAddInitialFile(null); }}
               onSave={(entry) => { addEntry(entry); setAddOpen(false); setAddInitialFile(null); }}
+              onQuick={(item, n, date) => { quickAdd(item, n, date); setAddOpen(false); setAddInitialFile(null); }}
               onSetApiKey={(k) => saveApiKey(k)}
               onRemoveFavourite={(id) => saveFavourites(favourites.filter(f => f.id !== id))}
               onUpsertFavourite={upsertFavourite}
@@ -2536,7 +2608,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     const IconPencil = (p) => (<svg {...SvgBase(p)}><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>);
 
     // ====================== ADD SHEET ======================
-    function AddSheet({ onClose, onSave, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite, initialTab, initialFile, initialDate }) {
+    function AddSheet({ onClose, onSave, onQuick, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite, initialTab, initialFile, initialDate }) {
       const [tab, setTab] = useState(initialTab || 'photo');
       const [logDate, setLogDate] = useState(initialDate || todayStr());
       const wrappedSave = (entry) => onSave({ ...entry, date: logDate });
@@ -2544,6 +2616,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       // a stray tap on the dimmed background must not throw it away. The X
       // still closes the sheet.
       const [hold, setHold] = useState(false);
+      const [opened, setOpened] = useState(null); // a usual meal opened for editing
       // Open the connection to the AI service while the camera is still being
       // aimed, so the request does not pay for the handshake.
       useEffect(() => {
@@ -2591,7 +2664,7 @@ Return ONLY a JSON object (no markdown, no preamble):
 
             <div style={{ display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 18 }}>
               {[{v:'photo',l:'Photo'},{v:'label',l:'Label'},{v:'manual',l:'Describe'},{v:'saved',l:'Saved'}].map(o => (
-                <button key={o.v} onClick={() => setTab(o.v)} style={{
+                <button key={o.v} onClick={() => { setOpened(null); setTab(o.v); }} style={{
                   flex: 1, border: 'none', padding: '10px 8px', borderRadius: 7,
                   background: tab === o.v ? C.ink : 'transparent',
                   color: tab === o.v ? C.bg : C.inkMuted,
@@ -2600,16 +2673,74 @@ Return ONLY a JSON object (no markdown, no preamble):
               ))}
             </div>
             {tab === 'photo' && <PhotoTab key="photo" onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="food" onHold={setHold}/>}
+            {tab === 'photo' && !hold && (
+              <UsualMeals logs={logs} favourites={favourites}
+                onLog={(item, n) => onQuick(item, n, logDate)}
+                onOpen={(item) => { setOpened(item); setTab('saved'); }}/>
+            )}
             {tab === 'label' && <PhotoTab key="label" onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="label" onHold={setHold}/>}
             {tab === 'manual' && <ManualTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} onHold={setHold}/>}
-            {tab === 'saved' && <SavedTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} favourites={favourites} logs={logs} onRemoveFavourite={onRemoveFavourite} onUpsertFavourite={onUpsertFavourite}/>}
+            {tab === 'saved' && <SavedTab key={opened ? 'opened' : 'list'} initialItem={opened} onLog={(item, n) => onQuick(item, n, logDate)} onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} favourites={favourites} logs={logs} onRemoveFavourite={onRemoveFavourite} onUpsertFavourite={onUpsertFavourite}/>}
           </div>
         </div>
       );
     }
 
-    function SavedTab({ onSave, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite }) {
-      const [selected, setSelected] = useState(null);
+    // The meals most likely to be logged right now, under the camera buttons.
+    // One tap logs a portion. The search looks through every meal ever logged.
+    function UsualMeals({ logs, favourites, onLog, onOpen }) {
+      const [q, setQ] = useState('');
+      const ranked = useMemo(() => rankMeals(logs, favourites), [logs, favourites]);
+      const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
+      const shown = words.length
+        ? ranked.filter(m => words.every(w => mealKey(m.item).includes(w))).slice(0, 25)
+        : ranked.slice(0, 6);
+      if (!ranked.length) return null;
+      return (
+        <div style={{ marginTop: 22 }}>
+          <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 8, fontWeight: 500 }}>Or log a usual meal</div>
+          <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search all your meals"
+            style={{
+              width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, background: C.surface,
+              fontSize: 15, color: C.ink, outline: 'none', boxSizing: 'border-box', fontFamily: fonts.body, marginBottom: 8
+            }}/>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+            {shown.map(m => (
+              <SavedRow key={mealKey(m.item)} item={singlePortion(m.item)} star={m.fav}
+                onPick={() => onOpen(m.fav ? m.item : singlePortion(m.item))} onLog={(n) => onLog(m.item, n)}/>
+            ))}
+            {shown.length === 0 && <div style={{ fontSize: 13, color: C.inkSoft, padding: '8px 2px' }}>No meal with that name yet.</div>}
+          </div>
+        </div>
+      );
+    }
+
+    // Confirms a one-tap log and offers the way back. Goes away by itself.
+    function AddedBar({ added, onUndo, onDone }) {
+      useEffect(() => { const t = setTimeout(onDone, 7000); return () => clearTimeout(t); }, []);
+      return (
+        <div style={{
+          position: 'fixed', left: 12, right: 12, bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))',
+          display: 'flex', justifyContent: 'center', zIndex: 41, pointerEvents: 'none'
+        }}>
+          <div role="status" style={{
+            pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 12, maxWidth: '100%',
+            background: C.ink, color: C.bg, borderRadius: 999, padding: '8px 8px 8px 16px',
+            fontSize: 13, boxShadow: '0 6px 20px rgba(27,24,21,0.25)'
+          }}>
+            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>Added {added.name}</span>
+            <span className="num" style={{ whiteSpace: 'nowrap' }}>{Math.round(added.calories)} kcal</span>
+            <button onClick={onUndo} style={{
+              border: 'none', borderRadius: 999, background: C.accent, color: '#fff',
+              padding: '9px 16px', fontSize: 13, fontWeight: 600, fontFamily: fonts.body
+            }}>Undo</button>
+          </div>
+        </div>
+      );
+    }
+
+    function SavedTab({ onSave, onLog, initialItem, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite }) {
+      const [selected, setSelected] = useState(initialItem || null);
       // Favourites and Recent as two sub-tabs, so switching between them is a
       // tap rather than a scroll past the whole other list.
       const [sub, setSub] = useState(favourites.length ? 'fav' : 'recent');
@@ -2631,7 +2762,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           const isFav = favourites.some(f => (f.name || '').trim().toLowerCase() === key);
           if (isFav) { seen.add(key); continue; }
           seen.add(key);
-          items.push(e);
+          items.push({ ...singlePortion(e), id: e.id });
           if (items.length >= 30) break;
         }
         return items;
@@ -2702,7 +2833,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {list.map((f, i) => (
                 <SavedRow key={f.id || i} item={f} isFav={sub === 'fav'}
-                  onPick={() => setSelected(f)}
+                  onPick={() => setSelected(f)} onLog={(n) => onLog(f, n)}
                   onRemove={sub === 'fav' ? () => onRemoveFavourite(f.id) : undefined}/>
               ))}
             </div>
@@ -2711,7 +2842,12 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function SavedRow({ item, isFav, onPick, onRemove }) {
+    // Tap the name to open and edit. The buttons log it at once: half, double, or one.
+    function SavedRow({ item, isFav, star, onPick, onRemove, onLog }) {
+      const chip = {
+        ...iconBtnStyle, width: 36, height: 36, padding: 0, background: C.bg, color: C.ink,
+        fontSize: 14, fontWeight: 500, fontFamily: fonts.body, flexShrink: 0
+      };
       return (
         <div style={{
           background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12,
@@ -2726,14 +2862,15 @@ Return ONLY a JSON object (no markdown, no preamble):
             }}>·</div>
           }/>
           <div onClick={onPick} style={{ flex: 1, minWidth: 0, cursor: 'pointer' }}>
-            <div style={{ fontWeight: 500, fontSize: 14, wordBreak: 'break-word', overflowWrap: 'anywhere', lineHeight: 1.3 }}>{item.name}</div>
+            <div style={{ fontWeight: 500, fontSize: 14, wordBreak: 'break-word', overflowWrap: 'anywhere', lineHeight: 1.3 }}>{item.name}{star && <span style={{ color: C.accent, fontSize: 12 }}> ★</span>}</div>
             <div className="num" style={{ fontSize: 12, color: C.inkMuted, marginTop: 2 }}>
               {Math.round(item.calories)} kcal · P {Math.round(item.protein)} · C {Math.round(item.carbs)} · F {Math.round(item.fat)}
             </div>
           </div>
-          <button onClick={onPick} style={{
-            ...iconBtnStyle, width: 32, height: 32, background: C.accent, color: 'white', border: 'none'
-          }} aria-label="Use">
+          <button onClick={() => onLog(0.5)} style={chip} aria-label={`Log half of ${item.name}`}>½</button>
+          <button onClick={() => onLog(2)} style={chip} aria-label={`Log two of ${item.name}`}>2×</button>
+          <button onClick={() => onLog(1)} style={{ ...chip, background: C.accent, color: 'white', border: 'none' }}
+            aria-label={`Log ${item.name}`}>
             <IconPlus size={16}/>
           </button>
           {isFav && onRemove && (
