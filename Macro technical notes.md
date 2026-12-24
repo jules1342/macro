@@ -77,7 +77,7 @@ Every backup carries `__app: 'macro'`, and both the Drive restore and the file i
 
 The relay was tested against a mock of the Apps Script (link, auto-push after a change, retry on reopen, new-phone restore), not against the live script, which needs Julian's account.
 
-Reset (`S.wipe`) clears storage but puts the relay link back, so a reset device stays linked but not ready: it never auto-pushes its empty state, and Settings offers Restore. It still wipes Receipts' other settings, because both apps share the origin. On boot the app calls `navigator.storage.persist()` so Chrome does not evict the store under storage pressure.
+Reset (`S.wipe`) clears storage but puts the relay link back, so a reset device stays linked but not ready: it never auto-pushes its empty state, and Settings offers Restore. It still wipes the Receipts and Heavy data on the phone, because the three apps share the origin. The confirm text says so. On boot the app calls `navigator.storage.persist()` so Chrome does not evict the store under storage pressure.
 
 ## The model
 
@@ -132,7 +132,11 @@ localStorage, about 5 MB. Photo meals carry a 384px copy at JPEG 0.8 (~25 KB), t
 ## Decisions that look wrong but are not
 
 - **Label energy.** The model only transcribes raw kJ and kcal. The code does the kJ to kcal conversion. This is deliberate, because the model gets the arithmetic wrong. Do not have the model output kcal directly.
-- **Portion maths** prefers the printed per-serving values over per-100g, to stop rounding drift.
+- **Portion maths** prefers the printed per-serving values over per-100g, to stop rounding drift. When the per-100g values of a saved item are edited, the editor also recalculates the per-serving values. If it did not, the old values would win.
+- **All log writes read `logsRef`, not `logs`.** An AI recalculation can finish after its sheet closes. A write from the `logs` of an old render deletes the entries added since then.
+- **Write to storage first, then set the state.** A full store throws. If the state changes first, the change looks saved and is not.
+- **Today moves on at midnight.** The app checks the date each minute and when it comes to the front. It moves `viewDate` only if `viewDate` was the day that ended.
+- **Save profile keeps an adjusted target** unless the calculator result changes with that save.
 - **The recovery beacon and banner code** is effectively dead now that `getUserMedia` does not reload, but it is left in harmlessly.
 
 ## State that lives on the phone, not in the repo
