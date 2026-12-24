@@ -191,6 +191,128 @@
       },
     };
 
+    // ====================== PHOTO STORE ======================
+    // Meal photos live in IndexedDB, not in localStorage. localStorage holds
+    // about 5 MB, shared with Receipts and Heavy, and photos filled it. An
+    // entry keeps only `photoId`. The id is a hash of the picture, so a repeated
+    // meal points at the same photo instead of copying it.
+    //
+    // If IndexedDB is not available, or is slow to answer, the entry keeps the
+    // picture inline as `imageData`, as it did before 2026-12-24. Everything
+    // that shows a photo accepts both forms.
+    const photoStore = (() => {
+      const DB = 'macro_photos';
+      let dbp = null;
+      const open = () => {
+        if (dbp) return dbp;
+        dbp = new Promise((res, rej) => {
+          if (!window.indexedDB) { rej(new Error('no IndexedDB')); return; }
+          const q = indexedDB.open(DB, 1);
+          q.onupgradeneeded = () => {
+            const db = q.result;
+            db.createObjectStore('photos');    // id -> { data, ts, up }
+            db.createObjectStore('snapshots'); // name -> backup text
+            db.createObjectStore('queue');     // id -> photo waiting for an estimate
+          };
+          q.onsuccess = () => { q.result.onversionchange = () => { q.result.close(); dbp = null; }; res(q.result); };
+          q.onerror = () => rej(q.error);
+          q.onblocked = () => rej(new Error('photo store is blocked'));
+        });
+        dbp.catch(() => { dbp = null; });
+        return dbp;
+      };
+      // Runs one transaction and resolves once it is committed, not merely asked for.
+      const tx = async (store, mode, fn) => {
+        const db = await open();
+        return new Promise((res, rej) => {
+          const t = db.transaction(store, mode);
+          const q = fn(t.objectStore(store));
+          t.oncomplete = () => res(q && q.result);
+          t.onerror = t.onabort = () => rej(t.error || new Error('photo store write failed'));
+        });
+      };
+      const cache = new Map(); // recent pictures, so a list does not flicker
+      const remember = (id, data) => {
+        cache.delete(id); cache.set(id, data);
+        if (cache.size > 80) cache.delete(cache.keys().next().value);
+      };
+      const hash = async (text) => {
+        const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+        return [...new Uint8Array(buf)].slice(0, 12).map(b => b.toString(16).padStart(2, '0')).join('');
+      };
+      const raw = (store, key) => tx(store, 'readonly', o => o.get(key));
+
+      // Saves a picture and reads it back before trusting it.
+      const put = async (data, extra) => {
+        const id = await hash(data);
+        const have = await raw('photos', id);
+        if (!have || have.data !== data) {
+          await tx('photos', 'readwrite', o => o.put({ data, ts: Date.now(), ...extra }, id));
+          const back = await raw('photos', id);
+          if (!back || back.data !== data) throw new Error('the photo did not save');
+        }
+        remember(id, data);
+        return id;
+      };
+      let fromDrive = null; // set by the Drive code below: (id) => data URL or null
+      const missing = new Set();
+      const get = async (id) => {
+        if (!id) return null;
+        if (cache.has(id)) return cache.get(id);
+        const rec = await raw('photos', id).catch(() => null);
+        let data = rec && rec.data;
+        if (!data && fromDrive && !missing.has(id)) {
+          data = await fromDrive(id).catch(() => null);
+          if (data) await put(data, { up: true }).catch(() => {});
+          else missing.add(id);
+        }
+        if (data) remember(id, data);
+        return data || null;
+      };
+      // An entry with its picture moved into the store. Never throws: on any
+      // failure or a long wait the entry comes back unchanged.
+      const externalise = async (entry) => {
+        if (!entry || !entry.imageData) return entry;
+        const { imageData, ...rest } = entry;
+        const wait = new Promise((_, rej) => setTimeout(() => rej(new Error('photo store is slow')), 2500));
+        try { return { ...rest, photoId: await Promise.race([put(imageData), wait]) }; }
+        catch (e) { try { logError('photo_store', e, null); } catch (_) {} return entry; }
+      };
+      return {
+        put, get, raw, tx, externalise,
+        peek: (id) => cache.get(id) || null,
+        setDriveSource: (fn) => { fromDrive = fn; },
+        list: async () => {
+          const db = await open();
+          return new Promise((res, rej) => {
+            const out = []; const t = db.transaction('photos', 'readonly');
+            t.objectStore('photos').openCursor().onsuccess = (e) => {
+              const c = e.target.result; if (!c) return;
+              out.push({ id: c.key, up: !!c.value.up, size: c.value.data.length }); c.continue();
+            };
+            t.oncomplete = () => res(out); t.onerror = () => rej(t.error);
+          });
+        },
+        markUploaded: async (id) => {
+          const rec = await raw('photos', id);
+          if (rec) await tx('photos', 'readwrite', o => o.put({ ...rec, up: true }, id));
+        },
+        clear: async () => {
+          cache.clear();
+          for (const store of ['photos', 'snapshots', 'queue']) await tx(store, 'readwrite', o => o.clear()).catch(() => {});
+        },
+      };
+    })();
+    const hasPhoto = (item) => !!(item && (item.imageData || item.photoId));
+    const photoOf = async (item) => (item && (item.imageData || await photoStore.get(item.photoId))) || null;
+    // Replaces inline pictures in a backup's logs and favourites with stored ones.
+    const externaliseAll = async (list) => {
+      if (!Array.isArray(list)) return list;
+      const out = [];
+      for (const e of list) out.push(await photoStore.externalise(e));
+      return out;
+    };
+
     // ====================== CALCULATOR ======================
     const ACTIVITY = {
       sedentary: { mult: 1.2, label: 'Sedentary (desk job, little exercise)' },
@@ -505,7 +627,26 @@
       return { __app: APP_ID, __schema: 1, __saved: new Date().toISOString(), ...data };
     };
 
-    const applyBackup = (data) => {
+    // The exported file carries the pictures inside it, so it stands alone. The
+    // Drive copy does not: its pictures go up once each, as separate files.
+    const exportPayload = async () => {
+      const data = backupPayload();
+      const fill = async (list) => {
+        const out = [];
+        for (const e of list) {
+          const pic = e && e.photoId ? await photoStore.get(e.photoId) : null;
+          if (pic) { const { photoId, ...rest } = e; out.push({ ...rest, imageData: pic }); }
+          else out.push(e);
+        }
+        return out;
+      };
+      for (const k of Object.keys(data)) {
+        if ((k === 'favourites' || k.startsWith('log:')) && Array.isArray(data[k])) data[k] = await fill(data[k]);
+      }
+      return data;
+    };
+
+    const applyBackup = async (data) => {
       if (!data || typeof data !== 'object') throw new Error('That file is not a Macro backup.');
       // Backups made before stamping have no __app, so treat those as ours.
       // Anything stamped for a different app is refused outright.
@@ -515,11 +656,15 @@
       const isMacroShaped = Object.keys(data).some(k => k === 'weights' || k === 'targets' || k.startsWith('log:'));
       if (!isMacroShaped) throw new Error('That file has no Macro data in it. Nothing was changed.');
 
-      let keys = 0;
+      // Pictures move to the photo store first. That part is slow, so it runs
+      // before anything is written, and the writes then happen together.
+      const ready = [];
       for (const [k, v] of Object.entries(data)) {
         if (!isBackupKey(k)) continue;   // same whitelist on the way in
-        S.set(k, v); keys++;
+        ready.push([k, k === 'favourites' || k.startsWith('log:') ? await externaliseAll(v) : v]);
       }
+      let keys = 0;
+      for (const [k, v] of ready) { S.set(k, v); keys++; }
       return keys;
     };
 
@@ -556,8 +701,40 @@
           localStorage.setItem(RELAY_OK_KEY, '1');
           if (gen === g) localStorage.removeItem(RELAY_DIRTY_KEY); // nothing changed mid-push
         } catch (_) {}
+        uploadPhotos(); // not awaited: the tracker itself is already safe
         return r;
       };
+
+      // Each photo goes up once, as its own file. Stops on the first failure and
+      // carries on after the next push or the next open.
+      let uploading = false;
+      const uploadPhotos = async () => {
+        if (uploading || !ready()) return;
+        uploading = true;
+        try {
+          for (const p of await photoStore.list()) {
+            if (p.up) continue;
+            const rec = await photoStore.raw('photos', p.id);
+            const m = rec && String(rec.data).match(/^data:([^;]+);base64,(.+)$/);
+            if (!m) continue;
+            await relayCall({ action: 'putFile', name: `photo-${p.id}.jpg`, mime: m[1], data: m[2] });
+            await photoStore.markUploaded(p.id);
+          }
+        } catch (_) {} finally { uploading = false; }
+      };
+      // A phone restored from Drive has entries but no pictures. Each one is
+      // fetched when it is first shown.
+      let driveFiles = null;
+      photoStore.setDriveSource(async (id) => {
+        if (!linked() || !navigator.onLine) return null;
+        if (!driveFiles) driveFiles = relayCall({ action: 'list' }).then(j => new Map((j.files || []).map(f => [f.name, f.id])));
+        let files;
+        try { files = await driveFiles; } catch (e) { driveFiles = null; throw e; }
+        const fid = files.get(`photo-${id}.jpg`);
+        if (!fid) return null;
+        const j = await relayCall({ action: 'getFile', id: fid });
+        return j.data ? `data:${j.mime || 'image/jpeg'};base64,${j.data}` : null;
+      });
 
       // One push at a time. A change that lands mid-push queues one more.
       const run = async (force = false) => {
@@ -592,7 +769,7 @@
       document.addEventListener('visibilitychange', flush);
       window.addEventListener('online', flush);
       window.addEventListener('pagehide', flush);
-      setTimeout(flush, 3000); // on open
+      setTimeout(() => { flush(); uploadPhotos(); }, 3000); // on open
 
       return {
         mark, run, flush, linked, ready,
@@ -1293,6 +1470,33 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
+    // The picture for an entry, from memory at once or from the store shortly after.
+    const usePhoto = (item) => {
+      const inline = (item && item.imageData) || null;
+      const id = (item && item.photoId) || null;
+      const [src, setSrc] = useState(() => inline || photoStore.peek(id));
+      useEffect(() => {
+        if (inline || !id) { setSrc(inline); return; }
+        let live = true;
+        setSrc(photoStore.peek(id));
+        photoStore.get(id).then(d => { if (live) setSrc(d); });
+        return () => { live = false; };
+      }, [inline, id]);
+      return src;
+    };
+    function PhotoThumb({ item, size, radius, empty }) {
+      const src = usePhoto(item);
+      if (!src) return empty || <div style={{ width: size, height: size, flexShrink: 0 }}/>;
+      return (
+        <div style={{
+          width: size, height: size, borderRadius: radius, flexShrink: 0,
+          backgroundImage: `url(${src})`, backgroundSize: 'cover',
+          backgroundPosition: 'center', border: `1px solid ${C.line}`
+        }}/>
+      );
+    }
+    const EntryPhoto = ({ item, maxHeight }) => <ZoomablePreview src={usePhoto(item)} maxHeight={maxHeight}/>;
+
     function ZoomablePreview({ src, maxHeight = 240 }) {
       const [open, setOpen] = useState(false);
       if (!src) return null;
@@ -1324,7 +1528,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2026-12-24b-opus-5-6';
+    const BUILD_VERSION = '2026-12-24c-photo-storage';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -1702,7 +1906,8 @@ Return ONLY a JSON object (no markdown, no preamble):
       };
       const saveWeights = (w) => { if (setOrWarn('weights', w)) setWeights(w); };
       const saveApiKey = (k) => { setApiKey(k); S.set('api_key', k); };
-      const saveFavourites = (f) => { if (setOrWarn('favourites', f)) setFavourites(f); };
+      const favouritesRef = useRef(favourites);
+      const saveFavourites = (f) => { if (setOrWarn('favourites', f)) { favouritesRef.current = f; setFavourites(f); } };
       // The newest logs. An AI recalculation can finish after the sheet that
       // started it has closed. Its save must build on what is logged now, not on
       // the logs from the render that opened the sheet, or it undoes later entries.
@@ -1736,9 +1941,9 @@ Return ONLY a JSON object (no markdown, no preamble):
         }
       };
 
-      const addEntry = (entry) => {
+      const addEntry = async (entry) => {
         const date = entry.date || todayStr();
-        const cleanEntry = { ...entry };
+        const cleanEntry = { ...await photoStore.externalise(entry) };
         delete cleanEntry.date;
         const existing = logsRef.current[date] || [];
         saveLog(date, [...existing, { ...cleanEntry, id: uid(), time: Date.now() }]);
@@ -1763,6 +1968,50 @@ Return ONLY a JSON object (no markdown, no preamble):
         }
       };
 
+      // One-time move of pictures saved inside the logs into the photo store. It
+      // works a day at a time, and a day is rewritten only after its pictures
+      // have been read back, so closing the app part-way loses nothing.
+      // A full copy of the tracker as it was is kept first: on this phone, and
+      // in Drive when this phone syncs.
+      const movePhotos = async () => {
+        const inline = (list) => (list || []).some(e => e && e.imageData);
+        if (!inline(favouritesRef.current) && !Object.values(logsRef.current).some(inline)) return;
+        const NAME = 'macro-before-photo-move.json';
+        if (!(await photoStore.raw('snapshots', NAME))) {
+          const text = JSON.stringify(backupPayload());
+          await photoStore.tx('snapshots', 'readwrite', o => o.put(text, NAME));
+          if ((await photoStore.raw('snapshots', NAME)) !== text) throw new Error('the safety copy did not save');
+        }
+        if (driveSync.ready() && !(await photoStore.raw('snapshots', 'in-drive'))) {
+          await relayCall({ action: 'putText', name: NAME, text: await photoStore.raw('snapshots', NAME) });
+          // Noted in the photo store: localStorage may have no room left at all.
+          await photoStore.tx('snapshots', 'readwrite', o => o.put('1', 'in-drive'));
+        }
+        const moved = async (list) => {
+          const ids = new Map();
+          for (const e of list) if (e && e.imageData && !ids.has(e.imageData)) ids.set(e.imageData, await photoStore.put(e.imageData));
+          return (e) => {
+            if (!e || !ids.has(e.imageData)) return e;
+            const { imageData, ...rest } = e;
+            return { ...rest, photoId: ids.get(imageData) };
+          };
+        };
+        // Newest list each time: food can be logged while this runs.
+        for (const date of Object.keys(logsRef.current)) {
+          if (!inline(logsRef.current[date])) continue;
+          const swap = await moved(logsRef.current[date]);
+          if (logsRef.current[date] && !saveLog(date, logsRef.current[date].map(swap))) return;
+        }
+        if (inline(favouritesRef.current)) {
+          const swap = await moved(favouritesRef.current);
+          saveFavourites(favouritesRef.current.map(swap));
+        }
+      };
+      useEffect(() => {
+        const t = setTimeout(() => movePhotos().catch(e => logError('photo_move', e, null)), 4000);
+        return () => clearTimeout(t);
+      }, []);
+
       const toggleFavourite = (entry) => {
         // Match by name (case-insensitive trim)
         const key = (entry.name || '').trim().toLowerCase();
@@ -1776,6 +2025,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             calories: entry.calories, protein: entry.protein,
             carbs: entry.carbs, fat: entry.fat,
             imageData: entry.imageData,
+            photoId: entry.photoId,
             labelData: entry.labelData,
             portionVisual: entry.portionVisual,
             items: entry.items,
@@ -1798,6 +2048,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           calories: fav.calories, protein: fav.protein,
           carbs: fav.carbs, fat: fav.fat,
           imageData: fav.imageData,
+          photoId: fav.photoId,
           labelData: fav.labelData,
           portionVisual: fav.portionVisual,
           items: fav.items,
@@ -1898,7 +2149,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               <SettingsView
                 profile={profile} targets={targets} apiKey={apiKey}
                 onProfile={saveProfile} onTargets={saveTargets} onApiKey={saveApiKey}
-                onReset={() => { S.wipe(); window.location.reload(); }}
+                onReset={async () => { await photoStore.clear().catch(() => {}); S.wipe(); window.location.reload(); }}
               />
             )}
           </div>
@@ -2466,20 +2717,14 @@ Return ONLY a JSON object (no markdown, no preamble):
           background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12,
           padding: 12, display: 'flex', alignItems: 'center', gap: 10
         }}>
-          {item.imageData ? (
-            <div style={{
-              width: 44, height: 44, borderRadius: 8, flexShrink: 0,
-              backgroundImage: `url(${item.imageData})`, backgroundSize: 'cover',
-              backgroundPosition: 'center', border: `1px solid ${C.line}`
-            }}/>
-          ) : (
+          <PhotoThumb item={item} size={44} radius={8} empty={
             <div style={{
               width: 44, height: 44, borderRadius: 8, flexShrink: 0,
               background: C.bg, border: `1px solid ${C.line}`,
               display: 'flex', alignItems: 'center', justifyContent: 'center',
               color: C.inkSoft, fontSize: 10, fontFamily: fonts.display
             }}>·</div>
-          )}
+          }/>
           <div onClick={onPick} style={{ flex: 1, minWidth: 0, cursor: 'pointer' }}>
             <div style={{ fontWeight: 500, fontSize: 14, wordBreak: 'break-word', overflowWrap: 'anywhere', lineHeight: 1.3 }}>{item.name}</div>
             <div className="num" style={{ fontSize: 12, color: C.inkMuted, marginTop: 2 }}>
@@ -2570,6 +2815,7 @@ Return ONLY a JSON object (no markdown, no preamble):
         carbs: num(item.carbs),
         fat: num(item.fat),
         imageData: item.imageData,
+        photoId: item.photoId,
         labelData: item.labelData,
         portionVisual: item.portionVisual,
         items: item.items,
@@ -2582,7 +2828,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [recalcErr, setRecalcErr] = useState(null);
       const [templateSaved, setTemplateSaved] = useState(false);
 
-      const recalcMode = entry.source === 'label' ? 'label' : (entry.imageData ? 'vision' : 'text');
+      const recalcMode = entry.source === 'label' ? 'label' : (hasPhoto(entry) ? 'vision' : 'text');
       const canRescale = !!(entry.labelData && (entry.labelData.per_100g?.calories != null || (entry.labelData.per_serving?.calories != null && entry.labelData.serving_size_g)));
       const hasPer100 = !!(entry.labelData?.per_100g);
 
@@ -2644,6 +2890,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             carbs: finalEntry.carbs,
             fat: finalEntry.fat,
             imageData: finalEntry.imageData,
+            photoId: finalEntry.photoId,
             labelData: finalEntry.labelData,
             portionVisual: finalEntry.portionVisual,
             items: finalEntry.items,
@@ -2683,7 +2930,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       return (
         <div>
           <button onClick={onCancel} style={{ ...secondaryBtn, marginTop: 0, marginBottom: 12 }}>← Back to saved meals</button>
-          {item.imageData && <ZoomablePreview src={item.imageData} maxHeight={180}/>}
+          {hasPhoto(item) && <EntryPhoto item={item} maxHeight={180}/>}
           {canRescale && (
             <LabelRescaler
               labelData={entry.labelData}
@@ -2871,9 +3118,10 @@ Return ONLY a JSON object (no markdown, no preamble):
       const desc = portionForApi ? `${entry.name}. ${portionForApi}` : entry.name;
 
       let r;
-      if (entry.imageData) {
+      const photo = await photoOf(entry);
+      if (photo) {
         // Image is ground truth; pass user's new text as extra context (treated as supplementary correction)
-        r = await analyseFoodImage(entry.imageData, apiKey, desc);
+        r = await analyseFoodImage(photo, apiKey, desc);
       } else {
         r = await analyseFoodDescription(desc, apiKey);
       }
@@ -3002,7 +3250,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       //   'label'  → never (strict label scans)
       //   'vision' → re-call vision API with stored image + new description
       //   'text'   → re-call describe API
-      const recalcMode = entry.source === 'label' ? 'label' : (entry.imageData ? 'vision' : 'text');
+      const recalcMode = entry.source === 'label' ? 'label' : (hasPhoto(entry) ? 'vision' : 'text');
       // canRescale: does this entry have per-100g data to rescale from?
       const canRescale = !!(entry.labelData && (entry.labelData.per_100g?.calories != null || (entry.labelData.per_serving?.calories != null && entry.labelData.serving_size_g)));
 
@@ -3083,7 +3331,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             </div>
 
-            {entry.imageData && <ZoomablePreview src={entry.imageData} maxHeight={200}/>}
+            {hasPhoto(entry) && <EntryPhoto item={entry} maxHeight={200}/>}
 
             <div style={{
               display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px',
@@ -5287,15 +5535,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                         padding: '8px 6px', fontSize: 14, borderRadius: 8,
                         cursor: 'pointer'
                       }}>
-                        {e.imageData ? (
-                          <div style={{
-                            width: 36, height: 36, borderRadius: 7, flexShrink: 0,
-                            backgroundImage: `url(${e.imageData})`, backgroundSize: 'cover',
-                            backgroundPosition: 'center', border: `1px solid ${C.line}`
-                          }}/>
-                        ) : (
-                          <div style={{ width: 36, height: 36, flexShrink: 0 }}/>
-                        )}
+                        <PhotoThumb item={e} size={36} radius={7}/>
                         <div style={{ flex: 1, minWidth: 0 }}>
                           <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{e.name}</div>
                           <div style={{ fontSize: 11, color: C.inkSoft }} className="num">
@@ -5392,6 +5632,35 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
+    function StorageCard() {
+      const [photos, setPhotos] = useState(null);
+      useEffect(() => {
+        photoStore.list()
+          .then(l => setPhotos({ n: l.length, mb: l.reduce((a, p) => a + p.size, 0) / 1e6, up: l.filter(p => p.up).length }))
+          .catch(() => setPhotos({ n: 0, mb: 0, up: 0, off: true }));
+      }, []);
+      // localStorage is capped near 5 MB per site, shared with Receipts and Heavy.
+      let chars = 0, inline = 0, cap = null;
+      try {
+        for (const k of Object.keys(localStorage)) {
+          const v = localStorage.getItem(k) || '';
+          chars += k.length + v.length;
+          if (k.startsWith('log:') || k === 'favourites') inline += (v.match(/data:image/g) || []).length;
+        }
+        cap = JSON.parse(localStorage.getItem('macro_last_capture') || 'null');
+      } catch (_) {}
+      return (
+        <div style={{ ...cardStyle, fontSize: 12, color: C.inkMuted, lineHeight: 1.6 }}>
+          <div>Logs and settings: <b style={{ color: C.ink }}>{(chars / 1e6).toFixed(1)} MB</b> of about 5 MB</div>
+          {photos && (photos.off
+            ? <div>Photo storage is not available, so photos stay with the logs.</div>
+            : <div>Meal photos: <b style={{ color: C.ink }}>{photos.n}</b>, {photos.mb.toFixed(1)} MB in their own storage{driveSync.linked() ? `, ${photos.up} copied to Drive` : ''}</div>)}
+          {inline > 0 && <div>{inline} older photo{inline === 1 ? '' : 's'} still to move. This happens a few seconds after the app opens.</div>}
+          {cap && <div>Last camera shot: {cap.how === 'photo' ? 'full still photo' : 'video frame (still photo unavailable)'}, {cap.kb} KB</div>}
+        </div>
+      );
+    }
+
     function SettingsView({ profile, targets, apiKey, onProfile, onTargets, onApiKey, onReset }) {
       const [p, setP] = useState(profile);
       const [t, setT] = useState(targets);
@@ -5464,7 +5733,7 @@ Return ONLY a JSON object (no markdown, no preamble):
         try {
           const j = await relayCall({ action: 'getText', name: DRIVE_FILE });
           if (j.text == null) throw new Error(`No ${DRIVE_FILE} in your Drive yet. Sync from a device that has your data first.`);
-          const n = applyBackup(JSON.parse(j.text));
+          const n = await applyBackup(JSON.parse(j.text));
           // This phone now matches Drive, so it is safe to auto-sync from here on.
           driveSync.setReady();
           try { localStorage.removeItem(RELAY_DIRTY_KEY); } catch (_) {}
@@ -5479,10 +5748,10 @@ Return ONLY a JSON object (no markdown, no preamble):
       const calc = calcTargets(p);
       const maskedKey = apiKey ? apiKey.slice(0, 8) + '...' + apiKey.slice(-4) : '';
 
-      const exportData = () => {
-        // Same stamped payload as a Drive sync, so an exported file and a Drive
-        // file are interchangeable and both carry the app marker.
-        const blob = new Blob([JSON.stringify(backupPayload(), null, 2)], { type: 'application/json' });
+      const exportData = async () => {
+        // Same stamped shape as a Drive sync, plus the pictures, so either file
+        // can be imported and both carry the app marker.
+        const blob = new Blob([JSON.stringify(await exportPayload(), null, 2)], { type: 'application/json' });
         const url = URL.createObjectURL(blob);
         const a = document.createElement('a');
         a.href = url;
@@ -5497,7 +5766,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           const text = await file.text();
           const data = JSON.parse(text);
           // Same guard as a Drive restore: refuse another app's backup.
-          const n = applyBackup(data);
+          const n = await applyBackup(data);
           alert(`Imported ${n} items. Reloading...`);
           window.location.reload();
         } catch (e) {
@@ -5714,26 +5983,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               {navigator.onLine ? 'online' : 'offline'}
             </div>
           </div>
-          {(() => {
-            // Storage is localStorage, capped near 5 MB per site (shared with
-            // Receipts). Photos are the only large thing in it.
-            let chars = 0, photos = 0;
-            try {
-              for (const k of Object.keys(localStorage)) {
-                const v = localStorage.getItem(k) || '';
-                chars += k.length + v.length;
-                if (k.startsWith('log:')) photos += (v.match(/data:image/g) || []).length;
-              }
-            } catch (_) {}
-            let cap = null;
-            try { cap = JSON.parse(localStorage.getItem('macro_last_capture') || 'null'); } catch (_) {}
-            return (
-              <div style={{ ...cardStyle, fontSize: 12, color: C.inkMuted, lineHeight: 1.6 }}>
-                <div>Storage used: <b style={{ color: C.ink }}>{(chars / 1e6).toFixed(1)} MB</b> of about 5 MB, {photos} saved meal photo{photos === 1 ? '' : 's'}</div>
-                {cap && <div>Last camera shot: {cap.how === 'photo' ? 'full still photo' : 'video frame (still photo unavailable)'}, {cap.kb} KB</div>}
-              </div>
-            );
-          })()}
+          <StorageCard/>
           <ErrorLogCard/>
 
           <div style={cardStyle}>
@@ -6129,7 +6379,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             <div style={{ fontSize: 12, color: C.inkSoft, marginTop: 4 }}>
               If reloading doesn't help, this clears the app's saved data on this device as a last resort. Your logged history will be lost.
             </div>
-            <button onClick={() => { if (window.confirm('Clear all saved data on this device, including Receipts and Heavy? This cannot be undone.')) { try { S.wipe(); } catch (_) {} window.location.reload(); } }}
+            <button onClick={() => { if (window.confirm('Clear all saved data on this device, including Receipts and Heavy? This cannot be undone.')) { photoStore.clear().catch(() => {}).then(() => { try { S.wipe(); } catch (_) {} window.location.reload(); }); } }}
               style={{ ...btn, background: 'transparent', color: C.red, border: `1px solid ${C.red}` }}>
               Clear saved data and reload
             </button>

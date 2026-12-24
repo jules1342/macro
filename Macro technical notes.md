@@ -59,9 +59,20 @@ Three external references remain, all deliberate:
 - **`heic2any@0.0.4` from jsdelivr**, loaded lazily and only when a HEIC file is picked. It is version-pinned, which is what makes it safe: the June incident was an *unpinned* dependency, not a CDN as such. Keep the pin.
 - **The App Data relay** (`script.google.com`), called only for Drive sync and never in the boot path. The Google sign-in script is gone.
 
+## Photo storage
+
+Meal photos live in IndexedDB (`macro_photos`), not in localStorage. An entry or a favourite keeps only a `photoId`. The id is a hash of the picture, so a repeated meal does not store a second copy.
+
+- **Both forms are valid.** If IndexedDB is not available, or takes more than 2.5 seconds, the entry keeps the picture inline as `imageData`. Use `hasPhoto`, `photoOf`, `usePhoto` and `PhotoThumb`. Do not read `imageData` directly.
+- **The one-time move** (`movePhotos` in `App`) runs 4 seconds after open while inline pictures remain. It first saves a full copy of the tracker in the `snapshots` store. If the phone syncs, it also writes `macro-before-photo-move.json` to Drive, and it does not move anything until that succeeds. It reads each picture back before it rewrites the day.
+- **Drive** gets each photo once, as `photo-<id>.jpg`, after a push of `macro.json`. A restored phone gets a photo from Drive when it first shows it.
+- **Export JSON** puts the pictures back inside the file. An import moves them to the photo store.
+- **Unused photos stay.** Nothing removes a photo whose entry was deleted. They are small, and a wrong clean-up loses data.
+- **The `queue` store** is for photos that wait for an estimate.
+
 ## Google Drive sync
 
-One file, at `App Data/Macros/macro.json`, written through the **App Data relay**: a Google Apps Script web app in Julian's own account (`drive-relay/Code.gs`). The app POSTs `{app, action, ...}` as plain text (a simple request, so no CORS preflight) to the relay link, which ends `/exec?k=<key>`. The relay decides the folder from the app name and only touches `App Data/<app>`.
+The tracker is one file, at `App Data/Macros/macro.json`, with the photos beside it. All of it is written through the **App Data relay**: a Google Apps Script web app in Julian's own account (`drive-relay/Code.gs`). The app POSTs `{app, action, ...}` as plain text (a simple request, so no CORS preflight) to the relay link, which ends `/exec?k=<key>`. The relay decides the folder from the app name and only touches `App Data/<app>`.
 
 Why a relay (2026-10-01): the previous in-app Google sign-in (GIS token model, `drive.file`) cannot work in the background. A browser-only app gets an access token for an hour at most, has no refresh token, and needs a user tap to open Google's pop-up for a new one. The token was also kept in sessionStorage, so every restart of the PWA asked for sign-in again. A refresh token needs a server holding a client secret; Apps Script is that server, free and inside Julian's account, and it needs no token from the phone at all.
 
