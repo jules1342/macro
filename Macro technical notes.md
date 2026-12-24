@@ -59,6 +59,13 @@ Three external references remain, all deliberate:
 - **`heic2any@0.0.4` from jsdelivr**, loaded lazily and only when a HEIC file is picked. It is version-pinned, which is what makes it safe: the June incident was an *unpinned* dependency, not a CDN as such. Keep the pin.
 - **The App Data relay** (`script.google.com`), called only for Drive sync and never in the boot path. The Google sign-in script is gone.
 
+## Repeat meals
+
+`rankMeals` lists each distinct meal by name, most likely first. Recent weeks count more, and so does the same time of day. A meal logged on a later day gives no time of day. The Photo tab of the + sheet shows the first six, and its search covers all meals ever logged.
+
+- The row buttons log at once (`quickAdd`): one portion, a half, or a double. The bar with Undo is the way back. A tap on the name opens the editor.
+- A half or a double keeps the single portion in `per`. `singlePortion` reads it, so the next repeat and a new favourite start from one portion. An edit to the entry removes `per`.
+
 ## Photo storage
 
 Meal photos live in IndexedDB (`macro_photos`), not in localStorage. An entry or a favourite keeps only a `photoId`. The id is a hash of the picture, so a repeated meal does not store a second copy.
