@@ -1320,7 +1320,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2026-12-08b-label-low-effort';
+    const BUILD_VERSION = '2026-12-24a-quick-fixes';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -1685,30 +1685,49 @@ Return ONLY a JSON object (no markdown, no preamble):
 
       const saveProfile = (p) => { setProfile(p); S.set('profile', p); };
       const saveTargets = (t) => { setTargets(t); S.set('targets', t); };
-      const saveWeights = (w) => { setWeights(w); S.set('weights', w); };
+      // Write first, then show. The other way round, a full store threw after
+      // the screen had updated, so the change looked saved and was not.
+      const setOrWarn = (key, value) => {
+        try { S.set(key, value); return true; }
+        catch (e) {
+          alert(e.kind === 'quota'
+            ? 'Storage is full and this change could not be saved. Export a backup, then clear some history.'
+            : e.message);
+          return false;
+        }
+      };
+      const saveWeights = (w) => { if (setOrWarn('weights', w)) setWeights(w); };
       const saveApiKey = (k) => { setApiKey(k); S.set('api_key', k); };
-      const saveFavourites = (f) => { setFavourites(f); S.set('favourites', f); };
+      const saveFavourites = (f) => { if (setOrWarn('favourites', f)) setFavourites(f); };
+      // The newest logs. An AI recalculation can finish after the sheet that
+      // started it has closed. Its save must build on what is logged now, not on
+      // the logs from the render that opened the sheet, or it undoes later entries.
+      const logsRef = useRef(logs);
+      const commitLogs = (next) => { logsRef.current = next; setLogs(next); };
       // Single write path for a day's log. If the store is full, retry the day
       // without its images (they are the only thing that is large) and say so,
-      // rather than losing the entry.
+      // rather than losing the entry. Returns true when the day was saved.
       const saveLog = (date, entries) => {
         if (entries.length === 0) {
-          const copy = { ...logs }; delete copy[date]; setLogs(copy);
+          const copy = { ...logsRef.current }; delete copy[date]; commitLogs(copy);
           S.del('log:' + date);
-          return;
+          return true;
         }
         try {
           S.set('log:' + date, entries);
-          setLogs({ ...logs, [date]: entries });
+          commitLogs({ ...logsRef.current, [date]: entries });
+          return true;
         } catch (e) {
-          if (e.kind !== 'quota') { alert(e.message); return; }
+          if (e.kind !== 'quota') { alert(e.message); return false; }
           const stripped = entries.map(({ imageData, ...rest }) => rest);
           try {
             S.set('log:' + date, stripped);
-            setLogs({ ...logs, [date]: stripped });
+            commitLogs({ ...logsRef.current, [date]: stripped });
             alert('Storage is nearly full, so this day was saved without its photos. Export a backup and clear old history to free space.');
+            return true;
           } catch (e2) {
             alert('Storage is full and the entry could not be saved. Export a backup, then clear some history.');
+            return false;
           }
         }
       };
@@ -1717,40 +1736,26 @@ Return ONLY a JSON object (no markdown, no preamble):
         const date = entry.date || todayStr();
         const cleanEntry = { ...entry };
         delete cleanEntry.date;
-        const existing = logs[date] || [];
+        const existing = logsRef.current[date] || [];
         saveLog(date, [...existing, { ...cleanEntry, id: uid(), time: Date.now() }]);
       };
 
       const deleteEntry = (date, id) => {
-        const next = (logs[date] || []).filter(e => e.id !== id);
+        const next = (logsRef.current[date] || []).filter(e => e.id !== id);
         saveLog(date, next);
       };
 
       const updateEntry = (originalDate, id, updates, newDate) => {
-        const oldEntries = (logs[originalDate] || []).filter(e => e.id !== id);
-        const entry = (logs[originalDate] || []).find(e => e.id === id);
+        const day = logsRef.current[originalDate] || [];
+        const entry = day.find(e => e.id === id);
         if (!entry) return;
         const updated = { ...entry, ...updates };
         const targetDate = newDate || originalDate;
         if (targetDate === originalDate) {
-          const all = (logs[originalDate] || []).map(e => e.id === id ? updated : e);
-          saveLog(originalDate, all);
-        } else {
-          // Move between days
-          saveLog(originalDate, oldEntries);
-          const dest = logs[targetDate] || [];
-          // Need to handle state correctly since saveLog is async-ish
-          const newDestEntries = [...dest, updated];
-          setLogs(prev => {
-            const copy = { ...prev };
-            if (oldEntries.length === 0) delete copy[originalDate];
-            else copy[originalDate] = oldEntries;
-            copy[targetDate] = newDestEntries;
-            return copy;
-          });
-          if (oldEntries.length === 0) S.del('log:' + originalDate);
-          else S.set('log:' + originalDate, oldEntries);
-          S.set('log:' + targetDate, newDestEntries);
+          saveLog(originalDate, day.map(e => e.id === id ? updated : e));
+        } else if (saveLog(targetDate, [...(logsRef.current[targetDate] || []), updated])) {
+          // Moved between days: the old copy goes only once the new one is saved.
+          saveLog(originalDate, day.filter(e => e.id !== id));
         }
       };
 
@@ -1806,6 +1811,27 @@ Return ONLY a JSON object (no markdown, no preamble):
       };
 
       const today = todayStr();
+      // The app can stay open past midnight. If Today was showing the day that
+      // has just ended, move it on, or breakfast is logged to yesterday.
+      const lastToday = useRef(today);
+      useEffect(() => {
+        const check = () => {
+          const now = todayStr(), was = lastToday.current;
+          if (now === was) return;
+          lastToday.current = now;
+          setViewDate(v => v === was ? now : v);
+        };
+        document.addEventListener('visibilitychange', check);
+        window.addEventListener('focus', check);
+        const timer = setInterval(check, 60000);
+        return () => {
+          document.removeEventListener('visibilitychange', check);
+          window.removeEventListener('focus', check);
+          clearInterval(timer);
+        };
+      }, []);
+      // A weigh-in saved with a blank date (possible before 2026-12-24) crashed Trends.
+      const datedWeights = useMemo(() => weights.filter(w => /^\d{4}-\d{2}-\d{2}$/.test(w?.date || '')), [weights]);
       const todayLog = logs[viewDate] || [];
       const shiftDay = (n) => {
         const d = new Date(viewDate + 'T00:00:00'); d.setDate(d.getDate() + n);
@@ -1844,7 +1870,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               />
             )}
             {view === 'weight' && (
-              <WeightView weights={weights} logs={logs} profile={profile} targets={targets}
+              <WeightView weights={datedWeights} logs={logs} profile={profile} targets={targets}
                 onAdd={(w) => {
                   const idx = weights.findIndex(x => x.date === w.date);
                   const next = idx >= 0
@@ -1860,7 +1886,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                 }} />
             )}
             {view === 'history' && (
-              <HistoryView logs={logs} targets={targets} weights={weights}
+              <HistoryView logs={logs} targets={targets} weights={datedWeights}
                 onEdit={(entry, date) => setEditEntry({ entry, date })}
                 onDeleteWeight={(date) => saveWeights(weights.filter(w => w.date !== date))}/>
             )}
@@ -1928,7 +1954,8 @@ Return ONLY a JSON object (no markdown, no preamble):
               onClose={() => setEditEntry(null)}
               onSave={(updates, newDate) => {
                 updateEntry(editEntry.date, editEntry.entry.id, updates, newDate);
-                setEditEntry(null);
+                // A late recalculation must not close a different entry's sheet.
+                setEditEntry(cur => cur === editEntry ? null : cur);
               }}
               onDelete={() => {
                 deleteEntry(editEntry.date, editEntry.entry.id);
@@ -2489,14 +2516,26 @@ Return ONLY a JSON object (no markdown, no preamble):
       const set = (patch) => {
         const next = { ...vals, ...patch };
         setVals(next);
+        const per100 = {
+          calories: num(next.calories),
+          protein_g: num(next.protein),
+          carbs_g: num(next.carbs),
+          fat_g: num(next.fat),
+        };
+        // Rescaling prefers the per-serving values, so they must follow the
+        // edit. Left alone, the old product's figures won.
+        const size = num(labelData?.serving_size_g);
+        const scale = (v) => Math.round(v * size / 10) / 10;
         onChange({
           ...labelData,
-          per_100g: {
-            calories: num(next.calories),
-            protein_g: num(next.protein),
-            carbs_g: num(next.carbs),
-            fat_g: num(next.fat),
-          },
+          per_100g: per100,
+          per_serving: size ? {
+            ...labelData.per_serving,
+            calories: scale(per100.calories),
+            protein_g: scale(per100.protein_g),
+            carbs_g: scale(per100.carbs_g),
+            fat_g: scale(per100.fat_g),
+          } : labelData?.per_serving,
         });
       };
 
@@ -2528,6 +2567,8 @@ Return ONLY a JSON object (no markdown, no preamble):
         fat: num(item.fat),
         imageData: item.imageData,
         labelData: item.labelData,
+        portionVisual: item.portionVisual,
+        items: item.items,
         source: item.source
       });
 
@@ -2577,6 +2618,8 @@ Return ONLY a JSON object (no markdown, no preamble):
             carbs: recalced.carbs,
             fat: recalced.fat,
             labelData: recalced.labelData,
+            portionVisual: recalced.portionVisual,
+            items: recalced.items,
           });
         } catch (e) {
           logError('saved_recalc', e, null);
@@ -2598,6 +2641,8 @@ Return ONLY a JSON object (no markdown, no preamble):
             fat: finalEntry.fat,
             imageData: finalEntry.imageData,
             labelData: finalEntry.labelData,
+            portionVisual: finalEntry.portionVisual,
+            items: finalEntry.items,
             source: finalEntry.source,
           });
         };
@@ -2617,6 +2662,8 @@ Return ONLY a JSON object (no markdown, no preamble):
             carbs: recalced.carbs,
             fat: recalced.fat,
             labelData: recalced.labelData,
+            portionVisual: recalced.portionVisual,
+            items: recalced.items,
           });
         } catch (e) {
           logError('saved_recalc', e, null);
@@ -2930,6 +2977,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             ...u,
             name: r.name,
             portion: r.portion,
+            portionVisual: r.portionVisual,
             calories: r.calories,
             protein: r.protein,
             carbs: r.carbs,
@@ -2997,6 +3045,8 @@ Return ONLY a JSON object (no markdown, no preamble):
             carbs: recalced.carbs,
             fat: recalced.fat,
             labelData: recalced.labelData,
+            portionVisual: recalced.portionVisual,
+            items: recalced.items,
           });
         } catch (e) {
           logError('entry_recalc', e, null);
@@ -3416,6 +3466,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [name, setName] = useState('');
 
       const fileRef = useRef();
+      const lastFile = useRef(null); // so a failed analysis can be tried again
       const [cameraOpen, setCameraOpen] = useState(false);
       useEffect(() => { if (onHold) onHold(!!preview); return () => { if (onHold) onHold(false); }; }, [!!preview]);
 
@@ -3428,6 +3479,7 @@ Return ONLY a JSON object (no markdown, no preamble):
 
       const handle = async (f, forcedMode) => {
         if (!f) return;
+        lastFile.current = f;
         const useMode = forcedMode || mode;
         const sizeMB = (f.size / 1048576).toFixed(1);
         // Preserve the source set at button-tap, add file info.
@@ -3461,7 +3513,10 @@ Return ONLY a JSON object (no markdown, no preamble):
             setLabel(r);
             setName(r.product_name || '');
             if (r.serving_size_g) setGrams(String(r.serving_size_g));
-            setAmountBy('grams'); setServings(1);
+            // Grams is the default, but it needs a serving weight or a per-100g
+            // column. With neither, only Servings can give a figure.
+            const gramsWork = r.serving_size_g || r.per_100g?.calories != null;
+            setAmountBy(!gramsWork && r.per_serving?.calories != null ? 'servings' : 'grams'); setServings(1);
           } else {
             const r = await analyseFoodImage(vd, apiKey);
             setResult({
@@ -3514,18 +3569,21 @@ Return ONLY a JSON object (no markdown, no preamble):
             questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : []
           });
           setCorrections(corrList);
+          return true;
         } catch (e) {
           logError('photo_refine', e, null);
           setErr(classifyError(e).kind === 'no_key' ? 'NO_KEY' : `Could not refine. ${errLine(e)}`);
+          return false;
         } finally { setLoading(false); }
       };
 
       const refine = async () => {
         if (!visionData || !refineText.trim()) return;
-        const next = [...corrections, refineText.trim()];
-        setRefineText('');
-        setRefineOpen(false);
-        await runFoodAnalysis(next);
+        // Cleared only once applied, so a failed call does not lose the typing.
+        if (await runFoodAnalysis([...corrections, refineText.trim()])) {
+          setRefineText('');
+          setRefineOpen(false);
+        }
       };
 
       const removeCorrection = async (i) => {
@@ -3581,6 +3639,14 @@ Return ONLY a JSON object (no markdown, no preamble):
         return null;
       }, [label, grams, servings, bySv]);
 
+      // Macros the label read could not make out. They count as 0 g, so say so.
+      const unread = useMemo(() => {
+        const src = label && [label.per_serving, label.per_100g].find(x => x?.calories != null);
+        if (!src) return [];
+        return [['protein_g', 'protein'], ['carbs_g', 'carbs'], ['fat_g', 'fat']]
+          .filter(([k]) => src[k] == null).map(([, l]) => l);
+      }, [label]);
+
       const labelPortion = () => {
         if (!bySv) return `${grams}g`;
         const n = num(servings);
@@ -3624,7 +3690,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             />
           )}
           <input ref={fileRef} type="file" accept="image/*"
-            onChange={(e) => handle(e.target.files?.[0])} style={{ display: 'none' }}/>
+            onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; handle(f); }} style={{ display: 'none' }}/>
 
           {!preview ? (
             <div>
@@ -3671,6 +3737,12 @@ Return ONLY a JSON object (no markdown, no preamble):
                 <ApiKeyPrompt onSet={onSetApiKey}/>
               ) : err && (
                 <div style={errBox}><IconAlert size={16}/><span>{err}</span></div>
+              )}
+              {err && !loading && !result && !label && (
+                <div>
+                  <button onClick={() => handle(lastFile.current, mode)} style={{ ...primaryBtn, marginTop: 10 }}>Try again</button>
+                  <button onClick={reset} style={{ ...secondaryBtn, marginTop: 10 }}>Use a different photo</button>
+                </div>
               )}
 
               {/* LABEL RESULT */}
@@ -3746,6 +3818,12 @@ Return ONLY a JSON object (no markdown, no preamble):
                       <div className="num" style={{ fontSize: 14, color: C.inkMuted, marginTop: 6 }}>
                         P {computed.protein}g · C {computed.carbs}g · F {computed.fat}g
                       </div>
+                    </div>
+                  )}
+                  {computed && unread.length > 0 && (
+                    <div style={{ ...errBox, marginBottom: 12 }}>
+                      <IconAlert size={16}/>
+                      <span>Could not read {unread.join(' or ')} on this label, so {unread.length > 1 ? 'they are' : 'it is'} counted as 0 g. Retake the photo, or edit the entry after you add it.</span>
                     </div>
                   )}
                   {computed && <button onClick={saveLabel} style={primaryBtn}>Add to today</button>}
@@ -3876,6 +3954,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             confidence: r.confidence || 'medium', notes: r.notes || '',
             questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : []
           });
+          return true;
         } catch (e) {
           logError('describe_estimate', e, null);
           if (classifyError(e).kind === 'no_key') setErr('NO_KEY');
@@ -3960,7 +4039,8 @@ Return ONLY a JSON object (no markdown, no preamble):
 
       const handleRefine = async () => {
         if (!refineText.trim()) return;
-        await onRefine(refineText);
+        // Keep the typing if the call failed.
+        if (!(await onRefine(refineText))) return;
         setRefineText('');
         setRefineOpen(false);
       };
@@ -4850,7 +4930,8 @@ Return ONLY a JSON object (no markdown, no preamble):
       const add = () => {
         const v = parseFloat(newKg);
         if (!v || v < 30 || v > 250) return;
-        onAdd({ date: newDate, kg: v });
+        onAdd({ date: newDate || todayStr(), kg: v });
+        if (!newDate) setNewDate(todayStr());
         setNewKg('');
       };
 
@@ -5490,7 +5571,11 @@ Return ONLY a JSON object (no markdown, no preamble):
             </Field>
             <button onClick={() => {
               onProfile(p);
-              if (mode === 'calculated') onTargets({ ...calc, mode: 'calculated' });
+              // Targets applied from the weight trend stay, unless this save
+              // changes something the calculator uses.
+              const before = calcTargets(profile);
+              const sameSums = ['calories', 'protein', 'carbs', 'fat'].every(k => before[k] === calc[k]);
+              if (mode === 'calculated' && !(targets?.mode === 'adjusted' && sameSums)) onTargets({ ...calc, mode: 'calculated' });
             }} style={primaryBtn}>Save profile</button>
           </div>
 
@@ -5654,7 +5739,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               </button>
             ) : (
               <div>
-                <div style={{ fontSize: 14, marginBottom: 12 }}>This deletes profile, targets, food logs, weights, and API key. Cannot be undone.</div>
+                <div style={{ fontSize: 14, marginBottom: 12 }}>This deletes profile, targets, food logs, weights and API key. It also deletes the Receipts and Heavy data saved on this phone, because the three apps share one store. Cannot be undone.</div>
                 <div style={{ display: 'flex', gap: 8 }}>
                   <button onClick={onReset} style={{ ...primaryBtn, background: C.red, marginTop: 0 }}>Delete everything</button>
                   <button onClick={() => setConfirmReset(false)} style={{ ...secondaryBtn, marginTop: 0 }}>Cancel</button>
@@ -6040,7 +6125,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             <div style={{ fontSize: 12, color: C.inkSoft, marginTop: 4 }}>
               If reloading doesn't help, this clears the app's saved data on this device as a last resort. Your logged history will be lost.
             </div>
-            <button onClick={() => { if (window.confirm('Clear all saved data on this device? This cannot be undone.')) { try { S.wipe(); } catch (_) {} window.location.reload(); } }}
+            <button onClick={() => { if (window.confirm('Clear all saved data on this device, including Receipts and Heavy? This cannot be undone.')) { try { S.wipe(); } catch (_) {} window.location.reload(); } }}
               style={{ ...btn, background: 'transparent', color: C.red, border: `1px solid ${C.red}` }}>
               Clear saved data and reload
             </button>
