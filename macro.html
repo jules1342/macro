@@ -818,16 +818,17 @@
     };
 
     // What the current AI request is doing, for the waiting line under a photo.
-    // One request runs at a time, so a single shared state is enough.
+    // Only one request shows here: the newest that the user is waiting for. A
+    // background estimate runs quiet, and an older request cannot clear a newer one.
     const aiProgress = (() => {
       const subs = new Set();
       let st = null; // { stage: 'sending' | 'thinking' | 'writing', since: ms }
       const emit = () => subs.forEach(fn => { try { fn(st); } catch (_) {} });
       return {
         get: () => st,
-        start: () => { st = { stage: 'sending', since: Date.now() }; emit(); },
+        start: () => { st = { stage: 'sending', since: Date.now() }; emit(); return st.since; },
         stage: (stage) => { if (st && st.stage !== stage) { st = { ...st, stage }; emit(); } },
-        end: () => { st = null; emit(); },
+        end: (since) => { if (st && st.since === since) { st = null; emit(); } },
         subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); },
       };
     })();
@@ -837,14 +838,15 @@
     // happening while it waits (sending, thinking, writing), and a long
     // silent request is the kind a mobile network drops, whereas a stream
     // keeps the connection busy with pings.
-    const readAnthropicStream = async (resp) => {
+    const readAnthropicStream = async (resp, quiet) => {
+      const stage = (x) => { if (!quiet) aiProgress.stage(x); };
       let text = '', stopReason = null, done = false, buf = '';
       const onEvent = (ev) => {
         if (!ev || !ev.type) return;
-        if (ev.type === 'message_start') aiProgress.stage('thinking');
+        if (ev.type === 'message_start') stage('thinking');
         else if (ev.type === 'content_block_start') {
           const t = ev.content_block && ev.content_block.type;
-          aiProgress.stage(t === 'text' ? 'writing' : 'thinking');
+          stage(t === 'text' ? 'writing' : 'thinking');
           if (t === 'text' && ev.content_block.text) text += ev.content_block.text;
         }
         else if (ev.type === 'content_block_delta') {
@@ -903,11 +905,11 @@
 
     // Single point for Anthropic requests. Throws errors tagged with a `kind`
     // so failures can be told apart: network vs HTTP status vs bad response.
-    const anthropicCall = async (messages, apiKey, maxTokens, effortOverride) => {
+    const anthropicCall = async (messages, apiKey, maxTokens, effortOverride, quiet) => {
       if (!apiKey) { const e = new Error('NO_API_KEY'); e.kind = 'no_key'; throw e; }
       // A caller can fix the effort for its own kind of request (label reads).
       const effort = AI_EFFORTS.some(x => x.id === effortOverride) ? effortOverride : currentEffort();
-      aiProgress.start();
+      const progress = quiet ? null : aiProgress.start();
       try {
         let resp;
         try {
@@ -929,7 +931,9 @@
               output_config: { effort },
               stream: true,
               messages
-            })
+            }),
+            // Nobody is watching a background request, so one that hangs must end by itself.
+            signal: quiet && AbortSignal.timeout ? AbortSignal.timeout(300000) : undefined
           });
         } catch (netErr) {
           // fetch only rejects on network-level failure (offline, DNS, CORS block)
@@ -958,7 +962,7 @@
           text = (result.content || []).filter(c => c.type === 'text').map(c => c.text).join('').trim();
           stopReason = result.stop_reason;
         } else {
-          ({ text, stopReason } = await readAnthropicStream(resp));
+          ({ text, stopReason } = await readAnthropicStream(resp, quiet));
         }
         // Name the two stop reasons that otherwise look like a garbled reply.
         if (stopReason === 'max_tokens') {
@@ -969,7 +973,7 @@
           const e = new Error('the AI declined to answer this one'); e.kind = 'bad_response'; throw e;
         }
         return text;
-      } finally { aiProgress.end(); }
+      } finally { if (!quiet) aiProgress.end(progress); }
     };
 
     // Parse a JSON object out of the model's text reply. Throws kind:'bad_response'
@@ -1011,7 +1015,7 @@
       }
     };
 
-    const callVision = async (fileOrDataUrl, prompt, apiKey, effortOverride) => {
+    const callVision = async (fileOrDataUrl, prompt, apiKey, effortOverride, quiet) => {
       if (!apiKey) { const e = new Error('NO_API_KEY'); e.kind = 'no_key'; throw e; }
       let parts;
       try { parts = await imageToParts(fileOrDataUrl); }
@@ -1023,7 +1027,7 @@
             { type: "image", source: { type: "base64", media_type: parts.mediaType, data: parts.data } },
             { type: "text", text: prompt }
           ]
-        }], apiKey, 12000, effortOverride);
+        }], apiKey, 12000, effortOverride, quiet);
         return parseJsonReply(text);
       });
     };
@@ -1074,7 +1078,7 @@ The user reads this to spot a wrong assumption and correct it, so make every ass
 Keep it to what drives the four numbers the app tracks: calories, protein, carbs and fat. Do not comment on fibre, sugars, sodium, vitamins or other nutrients, or on how nutrients are defined or counted.
 Write it as the working that produced the numbers, in the order you did it, so it reads as "this is how I got there". It must never read as checking, confirming or validating a result. Do not use words such as check, confirm, verify, validate, consistent with, close to or matches, and do not add a verification line, a "Check:" sum or any macro-to-kcal arithmetic.`;
 
-    const analyseFoodImage = (file, key, extraContext) => callVision(file,
+    const analyseFoodImage = (file, key, extraContext, quiet) => callVision(file,
 `Analyse this food photograph. Identify the food(s) and estimate the total portion size visible.
 
 ${AU_CONTEXT}
@@ -1147,7 +1151,7 @@ Return ONLY a JSON object (no markdown fences, no preamble) with this shape:
   "questions": ["question 1", "question 2"],
   "learned_used": "the past correction or product you used, or an empty string"
 }`,
-      key);
+      key, undefined, quiet);
 
     // Convert a raw extracted energy block to kcal, in code (the model only
     // transcribes numbers; it must not do the kJ->kcal maths, which it gets
@@ -1293,7 +1297,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     // An entry logged as a half or a double keeps the single portion in `per`, so
     // the next repeat starts from one portion and not from the half.
     const singlePortion = (item) => {
-      const { per, id, _date, time, ...rest } = item;
+      const { per, id, _date, time, qid, unchecked, ...rest } = item;
       return per ? { ...rest, ...per } : rest;
     };
     const mealKey = (item) => ((item && item.name) || '').trim().toLowerCase();
@@ -1399,6 +1403,100 @@ ${packs.join('\n')}
 `;
       },
     };
+
+    // ====================== PHOTO QUEUE ======================
+    // The model's reply for a meal, in the shape the app shows and saves.
+    const foodResult = (r) => ({
+      name: r.name || 'Food',
+      portion: r.portion_estimate || '',
+      portionVisual: r.portion_visual || '',
+      items: normaliseItems(r.items),
+      calories: num(r.calories), protein: num(r.protein_g),
+      carbs: num(r.carbs_g), fat: num(r.fat_g),
+      confidence: r.confidence || 'medium', notes: r.notes || '',
+      questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : [],
+      learnedUsed: typeof r.learned_used === 'string' ? r.learned_used.trim() : ''
+    });
+    // Every meal photo is written here before it is sent, so closing the app, or
+    // Android closing it, does not lose the shot. A photo is `held` while its
+    // sheet is open. It leaves the queue when it is saved or discarded there. Any
+    // other photo found here is estimated in the background and logged.
+    const photoQueue = (() => {
+      const items = new Map(); // id -> { id, data, date, ts, tries, error, stopped }
+      const held = new Set(), subs = new Set();
+      const left = new Set(); // held, but its sheet has closed and its request is still going
+      let running = null, deliver = null, key = '', loaded = false;
+      const emit = () => subs.forEach(fn => { try { fn(); } catch (_) {} });
+      const save = (it) => photoStore.tx('queue', 'readwrite', o => o.put(it, it.id));
+      const remove = async (id) => {
+        items.delete(id); held.delete(id); left.delete(id); emit();
+        await photoStore.tx('queue', 'readwrite', o => o.delete(id)).catch(() => {});
+      };
+      const update = (id, patch) => {
+        const it = items.get(id); if (!it) return;
+        const next = { ...it, ...patch }; items.set(id, next); emit();
+        save(next).catch(() => {});
+      };
+      // Logs a finished estimate, then drops the photo. The entry carries the queue
+      // id, so a close between the two steps cannot log the meal twice.
+      const finish = async (id, reply) => {
+        const it = items.get(id); if (!it) return;
+        if (await deliver(it, foodResult(reply))) await remove(id);
+        else { held.delete(id); left.delete(id); update(id, { stopped: true, error: 'The entry could not be saved.' }); }
+      };
+      const fail = (id, e) => {
+        const it = items.get(id); if (!it) return;
+        held.delete(id); left.delete(id);
+        const kind = classifyError(e).kind;
+        const tries = it.tries + (kind === 'network' ? 0 : 1);
+        const again = kind === 'network' || (e && (e.status === 429 || e.status >= 500) && tries < 5) || tries < 2;
+        update(id, { tries, error: errLine(e), stopped: !again || kind === 'no_key' });
+        return kind;
+      };
+      const run = async () => {
+        if (running || !deliver || !key || !navigator.onLine) return;
+        for (;;) {
+          const it = [...items.values()].find(x => !held.has(x.id) && !x.stopped);
+          if (!it) return;
+          running = it.id; emit();
+          try { await finish(it.id, await analyseFoodImage(it.data, key, undefined, true)); }
+          catch (e) {
+            logError('photo_queue', e, null);
+            fail(it.id, e); return; // the next open, reconnect or minute tries again
+          } finally { running = null; emit(); }
+        }
+      };
+      return {
+        subscribe: (fn) => { subs.add(fn); return () => subs.delete(fn); },
+        list: () => [...items.values()].filter(x => !held.has(x.id) || left.has(x.id)).sort((a, b) => b.ts - a.ts),
+        busy: (id) => running === id || left.has(id),
+        setKey: (k) => { key = k; run(); },
+        start: async (fn) => {
+          deliver = fn;
+          if (!loaded) {
+            loaded = true;
+            const all = await photoStore.tx('queue', 'readonly', o => o.getAll()).catch(() => []);
+            for (const it of all || []) if (!items.has(it.id)) items.set(it.id, it);
+            emit();
+          }
+          run();
+        },
+        run,
+        hold: async (data, date) => {
+          const it = { id: uid(), data, date, ts: Date.now(), tries: 0, error: null, stopped: false };
+          held.add(it.id);
+          await save(it);
+          items.set(it.id, it);
+          return it.id;
+        },
+        // The sheet closed but its request is still going. It reports back here.
+        detach: (id, date) => { left.add(id); update(id, { date }); },
+        release: (id, date) => { held.delete(id); update(id, { ...(date ? { date } : {}), stopped: false, error: null }); run(); },
+        finish, remove,
+        fail: (id, e) => { fail(id, e); },
+        retry: (id) => { update(id, { stopped: false, tries: 0, error: null }); run(); },
+      };
+    })();
 
     // ====================== ICONS ======================
     const SvgBase = (props) => ({
@@ -1641,7 +1739,7 @@ ${packs.join('\n')}
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2026-12-24e-food-memory';
+    const BUILD_VERSION = '2026-12-24f-photo-queue';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -2054,14 +2152,29 @@ ${packs.join('\n')}
         }
       };
 
-      const addEntry = async (entry) => {
+      const addEntry = async (entry, time = Date.now()) => {
         const date = entry.date || todayStr();
         const cleanEntry = { ...await photoStore.externalise(entry) };
         delete cleanEntry.date;
         const existing = logsRef.current[date] || [];
         const id = uid();
-        return saveLog(date, [...existing, { ...cleanEntry, id, time: Date.now() }]) ? { date, id } : null;
+        return saveLog(date, [...existing, { ...cleanEntry, id, time }]) ? { date, id } : null;
       };
+      // Photos left to finish on their own: closed early, taken offline, or cut
+      // off when Android closed the app.
+      useEffect(() => {
+        photoQueue.start(async (it, result) => {
+          if ((logsRef.current[it.date] || []).some(e => e.qid === it.id)) return true;
+          const thumb = await dataUrlToBlob(it.data).then(b => compressImageToDataURL(b, 384, 0.8)).catch(() => null);
+          return !!(await addEntry({ ...result, date: it.date, imageData: thumb || undefined, source: 'photo', qid: it.id, unchecked: true }, it.ts));
+        });
+        const go = () => { if (!document.hidden) photoQueue.run(); };
+        window.addEventListener('online', go);
+        document.addEventListener('visibilitychange', go);
+        const timer = setInterval(go, 60000);
+        return () => { window.removeEventListener('online', go); document.removeEventListener('visibilitychange', go); clearInterval(timer); };
+      }, []);
+      useEffect(() => { photoQueue.setKey(apiKey); }, [apiKey]);
       // A one-tap repeat. The bar that follows is the way back from a wrong tap.
       const [added, setAdded] = useState(null);
       const quickAdd = async (item, n, date) => {
@@ -2244,7 +2357,10 @@ ${packs.join('\n')}
                 date={viewDate} isToday={viewDate === today}
                 onPrev={() => shiftDay(-1)} onNext={() => shiftDay(1)} onToday={() => setViewDate(today)}
                 onDelete={(id) => deleteEntry(viewDate, id)}
-                onEdit={(entry) => setEditEntry({ entry, date: viewDate })}
+                onEdit={(entry) => {
+                  setEditEntry({ entry, date: viewDate });
+                  if (entry.unchecked) updateEntry(viewDate, entry.id, { unchecked: undefined }); // opening it is the check
+                }}
                 isFavourite={isFavourite} onToggleFavourite={toggleFavourite}
               />
             )}
@@ -2472,6 +2588,7 @@ ${packs.join('\n')}
           </div>
 
           <SectionHeader>{isToday ? "Today's food" : 'Food that day'}</SectionHeader>
+          <PendingPhotos date={date}/>
           {log.length === 0 ? (
             <div style={{ ...cardStyle, textAlign: 'center', color: C.inkMuted, padding: '32px 20px' }}>
               Nothing logged yet. Tap <b style={{color: C.ink}}>+</b> to add.
@@ -2488,6 +2605,42 @@ ${packs.join('\n')}
               ))}
             </div>
           )}
+        </div>
+      );
+    }
+
+    // Photos still waiting for an estimate. They are not in the totals yet.
+    function PendingPhotos({ date }) {
+      const [, redraw] = useState(0);
+      useEffect(() => photoQueue.subscribe(() => redraw(n => n + 1)), []);
+      const [online, setOnline] = useState(navigator.onLine);
+      useEffect(() => {
+        const f = () => setOnline(navigator.onLine);
+        window.addEventListener('online', f); window.addEventListener('offline', f);
+        return () => { window.removeEventListener('online', f); window.removeEventListener('offline', f); };
+      }, []);
+      const list = photoQueue.list().filter(x => x.date === date);
+      if (!list.length) return null;
+      return (
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 8 }}>
+          {list.map(it => (
+            <div key={it.id} style={{ background: C.surface, border: `1px dashed ${C.line}`, borderRadius: 14, padding: 12, display: 'flex', alignItems: 'center', gap: 12 }}>
+              <div style={{ width: 44, height: 44, borderRadius: 8, flexShrink: 0, backgroundImage: `url(${it.data})`, backgroundSize: 'cover', backgroundPosition: 'center' }}/>
+              <div style={{ flex: 1, minWidth: 0, fontSize: 13, color: C.inkMuted, lineHeight: 1.4 }}>
+                <div style={{ color: C.ink, fontWeight: 500 }}>{it.stopped ? 'Could not estimate this photo' : online ? 'Estimating this photo' : 'Waiting for a connection'}</div>
+                {it.stopped ? it.error : 'It is added to your log when it is ready.'}
+              </div>
+              {it.stopped
+                ? <button onClick={() => photoQueue.retry(it.id)} style={{ ...iconBtnStyle, width: 'auto', padding: '8px 12px', fontSize: 12 }}>Try again</button>
+                : online && photoQueue.busy(it.id) && <IconLoader size={16}/>}
+              {!photoQueue.busy(it.id) && (
+                <ConfirmDelete onConfirm={() => photoQueue.remove(it.id)} ariaLabel="Delete this photo" style={iconBtnStyle}
+                  armedStyle={{ background: C.red, borderColor: C.red, color: 'white', fontSize: 11, fontWeight: 600 }} armedChildren="Sure?">
+                  <IconTrash size={14}/>
+                </ConfirmDelete>
+              )}
+            </div>
+          ))}
         </div>
       );
     }
@@ -2640,6 +2793,9 @@ ${packs.join('\n')}
                   </div>
                 )
               )}
+              {entry.unchecked && (
+                <div style={{ fontSize: 12, color: C.accent, fontWeight: 500, marginTop: 2, marginBottom: 2 }}>New estimate. Tap to check it.</div>
+              )}
               {entry.portionVisual && (
                 <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 2, marginBottom: 2 }}>
                   About {entry.portionVisual}
@@ -2729,7 +2885,7 @@ ${packs.join('\n')}
                 }}>{o.l}</button>
               ))}
             </div>
-            {tab === 'photo' && <PhotoTab key="photo" onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="food" onHold={setHold}/>}
+            {tab === 'photo' && <PhotoTab key="photo" onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="food" onHold={setHold} logDate={logDate} onClose={onClose}/>}
             {tab === 'photo' && !hold && (
               <UsualMeals logs={logs} favourites={favourites}
                 onLog={(item, n) => onQuick(item, n, logDate)}
@@ -3581,6 +3737,18 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             </div>
 
+            {entry.unchecked && entry.questions && entry.questions.length > 0 && (
+              <div style={{ background: '#FFF6E6', border: '1px solid #E8D08C', borderRadius: 12, padding: 14, marginBottom: 16 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                  <IconHelp size={16}/><b style={{ fontSize: 13 }}>Claude wants to know</b>
+                </div>
+                <ul style={{ margin: 0, paddingLeft: 20, fontSize: 14, color: C.ink, lineHeight: 1.6 }}>
+                  {entry.questions.map((q, i) => <li key={i}>{q}</li>)}
+                </ul>
+                <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 8 }}>Answer in the comment box below.</div>
+              </div>
+            )}
+
             {/* Adjust by comment: natural-language correction, AI recalculates */}
             <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 16, marginBottom: 16 }}>
               <div style={{ fontSize: 13, fontWeight: 500, color: C.ink, marginBottom: 4 }}>Adjust with a comment</div>
@@ -3896,7 +4064,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function PhotoTab({ onSave, apiKey, onSetApiKey, initialFile, fixedMode, onHold }) {
+    function PhotoTab({ onSave, apiKey, onSetApiKey, initialFile, fixedMode, onHold, logDate, onClose }) {
       const [mode, setMode] = useState(fixedMode || 'food');
       const [preview, setPreview] = useState(null);
       const [visionData, setVisionData] = useState(null);
@@ -3921,7 +4089,28 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [cameraOpen, setCameraOpen] = useState(false);
       useEffect(() => { if (onHold) onHold(!!preview); return () => { if (onHold) onHold(false); }; }, [!!preview]);
 
+      // This photo's place in the queue. `left` is set when the user leaves it to
+      // finish without the sheet.
+      const queued = useRef({ id: null, left: false });
+      const [canLeave, setCanLeave] = useState(false);
+      const gone = useRef(false);
+      const dropQueued = () => {
+        const q = queued.current;
+        if (q.id && !q.left) photoQueue.remove(q.id);
+        queued.current = { id: null, left: false }; setCanLeave(false);
+      };
+      useEffect(() => () => { gone.current = true; const q = queued.current; if (q.id && !q.left) photoQueue.remove(q.id); }, []);
+      const leave = () => {
+        const q = queued.current; if (!q.id) return;
+        q.left = true;
+        const date = logDate || todayStr();
+        // A request still going reports to the queue itself. After a failure, the queue starts again.
+        if (loading) photoQueue.detach(q.id, date); else photoQueue.release(q.id, date);
+        onClose();
+      };
+
       const reset = () => {
+        dropQueued();
         setPreview(null); setVisionData(null); setErr(null);
         setResult(null); setRefineOpen(false); setRefineText(''); setCorrections([]);
         setLabel(null); setGrams(''); setName('');
@@ -3941,6 +4130,8 @@ Return ONLY a JSON object (no markdown, no preamble):
           sizeMB, type: f.type, name: f.name, stage: 'file-received'
         });
         const previewUrl = URL.createObjectURL(f);
+        dropQueued();
+        const mine = queued.current;
         setPreview(previewUrl);
         setErr(null); setResult(null); setLabel(null);
         setRefineOpen(false); setRefineText(''); setCorrections([]);
@@ -3969,18 +4160,15 @@ Return ONLY a JSON object (no markdown, no preamble):
             const gramsWork = r.serving_size_g || r.per_100g?.calories != null;
             setAmountBy(!gramsWork && r.per_serving?.calories != null ? 'servings' : 'grams'); setServings(1);
           } else {
+            // Not awaited: writing the photo down must not delay the request.
+            const kept = photoQueue.hold(vd, logDate || todayStr()).then((id) => {
+              mine.id = id;
+              if (gone.current || queued.current !== mine) photoQueue.remove(id); else setCanLeave(true);
+            }).catch(() => {});
             const r = await analyseFoodImage(vd, apiKey);
-            setResult({
-              name: r.name || 'Food',
-              portion: r.portion_estimate || '',
-              portionVisual: r.portion_visual || '',
-              items: normaliseItems(r.items),
-              calories: num(r.calories), protein: num(r.protein_g),
-              carbs: num(r.carbs_g), fat: num(r.fat_g),
-              confidence: r.confidence || 'medium', notes: r.notes || '',
-              questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : [],
-              learnedUsed: typeof r.learned_used === 'string' ? r.learned_used.trim() : ''
-            });
+            await kept;
+            if (mine.left) { await photoQueue.finish(mine.id, r); beaconPhotoEnd(); return; }
+            setResult(foodResult(r));
             firstRead.current = { name: r.name || 'Food', portion: r.portion_estimate || '', calories: num(r.calories) };
           }
           beaconPhotoEnd();
@@ -3989,6 +4177,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           beaconPhotoEnd();
           const stage = useMode === 'label' ? 'label_capture' : 'photo_capture';
           logError(stage, e, { sizeMB, fileType: f.type || 'unknown' });
+          if (mine.left) { photoQueue.fail(mine.id, e); return; }
           if (classifyError(e).kind === 'no_key') setErr('NO_KEY');
           else setErr(`${errLine(e)} [${sizeMB}MB, ${f.type || 'unknown type'}]`);
         } finally { setLoading(false); }
@@ -4187,6 +4376,9 @@ Return ONLY a JSON object (no markdown, no preamble):
               {loading && (
                 <AiStatus label={mode === 'label' ? 'Reading the label' : (corrections.length || result ? 'Refining the estimate' : 'Analysing your food')}/>
               )}
+              {loading && canLeave && !result && (
+                <button onClick={leave} style={{ ...secondaryBtn, marginTop: 10 }}>Close and log it when it is ready</button>
+              )}
               {err === 'NO_KEY' ? (
                 <ApiKeyPrompt onSet={onSetApiKey}/>
               ) : err && (
@@ -4195,6 +4387,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               {err && !loading && !result && !label && (
                 <div>
                   <button onClick={() => handle(lastFile.current, mode)} style={{ ...primaryBtn, marginTop: 10 }}>Try again</button>
+                  {canLeave && err !== 'NO_KEY' && <button onClick={leave} style={{ ...secondaryBtn, marginTop: 10 }}>Keep the photo and estimate it later</button>}
                   <button onClick={reset} style={{ ...secondaryBtn, marginTop: 10 }}>Use a different photo</button>
                 </div>
               )}
@@ -4295,7 +4488,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                         {result.notes && <div style={{marginTop: 4, color: C.inkSoft, fontStyle: 'italic'}}>{result.notes}</div>}
                       </div>
                     )}
-                    onSave={() => { if (firstRead.current) foodMemory.learn(firstRead.current, result, corrections); onSave({...result, imageData: thumb || undefined, source: 'photo'}); }}
+                    onSave={() => { if (firstRead.current) foodMemory.learn(firstRead.current, result, corrections); onSave({...result, imageData: thumb || undefined, source: 'photo', qid: queued.current.id || undefined}); }}
                     showPortion/>
 
                   {corrections.length > 0 && (

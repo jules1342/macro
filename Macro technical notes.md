@@ -81,7 +81,16 @@ Meal photos live in IndexedDB (`macro_photos`), not in localStorage. An entry or
 - **Drive** gets each photo once, as `photo-<id>.jpg`, after a push of `macro.json`. A restored phone gets a photo from Drive when it first shows it.
 - **Export JSON** puts the pictures back inside the file. An import moves them to the photo store.
 - **Unused photos stay.** Nothing removes a photo whose entry was deleted. They are small, and a wrong clean-up loses data.
-- **The `queue` store** is for photos that wait for an estimate.
+- **The `queue` store** holds photos that wait for an estimate. See "Photo queue".
+
+## Photo queue
+
+`photoQueue` writes each meal photo to the phone when the request starts. A photo is `held` while its sheet is open, and it leaves the queue when the user saves or discards it. A photo in the queue that is not held gets its estimate in the background, one at a time. The app logs it on the day it was taken, with `unchecked: true`. To open the entry clears that flag.
+
+- The queue runs when the app opens, comes to the front or comes online, and each minute. A web app cannot run after Android closes it, so an estimate that was cut off finishes on the next open.
+- A network failure waits without a limit. Other failures stop after two tries, or five for an overloaded service, and Today shows Try again.
+- The entry keeps the queue id as `qid`, so a close between the log and the removal cannot log a meal twice.
+- Labels do not use the queue, because the user must enter the amount.
 
 ## Google Drive sync
 
