@@ -33,11 +33,24 @@ Three rules keep this safe:
 
 - The service worker only caches a page that has the `macro-build` meta tag. A wifi login page or an error page does not have the tag, so it cannot replace the app in the cache.
 - `UpdateBar` in `macro.html` compares the tag in the cached copy with its own `BUILD_VERSION`. Thus a build must always change `BUILD_VERSION`, or the phone does not offer it.
-- Bump `CACHE` in `app/sw.js` when `sw.js` or an icon changes. The activate step deletes every other cache on the origin, and that includes the offline cache of Heavy. Julian accepted this.
+- Bump `CACHE` in `app/sw.js` when `sw.js`, the manifest or an icon changes. The activate step deletes only the old `macro-` caches, so the caches of Receipts and Heavy stay.
 
 The Google Fonts stylesheet loads as a print sheet and changes to `all` when it arrives, so it does not block the first paint. The service worker caches the stylesheet and the font files. The `crossorigin` attribute on the link is necessary: without it the response is opaque, and Chrome counts an opaque response as several megabytes of storage.
 
 `App` reads storage in its first render (lazy `useState`), not in an effect. With the effect, the first paint had no profile, and the onboarding screen showed for one frame.
+
+## Layout for the two screens
+
+Julian uses a Galaxy Z Fold 8 (2026-12-29). The outer screen is about 416 x 600 CSS px. The inner screen is about 816 x 560, and it is landscape when the phone is open. These figures come from published specifications, not from the phone.
+
+- `measureLayout()` gives the layout. `split` starts at 600 px wide: two columns. `rail` puts the menu on the left. Components read the layout with `useLayout()`.
+- The layout changes only when the **width** changes. The keyboard changes the height, and a height rule changed the layout while Julian typed.
+- The two layouts use **one component tree**. Only styles change. Do not return a different tree for each width: React then discards the typed text, the open sheet and the photo that is waiting for an estimate when Julian folds the phone.
+- `Sheet` is the one shell for Add food and Edit. It slides up on a narrow screen. On a wide screen it docks on the right, so the day's totals stay in view. Its save button stays in view at the bottom.
+- `usePicks` holds the open day in History and the open section in Settings. A narrow screen opens the item below its row. A wide screen shows the last pick beside the list.
+- The JSON import input is at the root of Settings, not in the Backup section. If a fold removes it while the file picker is open, the import is lost.
+- Charts draw at their real width (`useBoxWidth`). Do not stretch the `viewBox`: the labels become too large on the inner screen.
+- The manifest has `"orientation": "any"`. With `portrait`, Android can turn or letterbox the app on the inner screen.
 
 ## The icon
 

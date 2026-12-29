@@ -60,6 +60,8 @@
     ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
     @keyframes fadein { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
     @keyframes slideup { from { transform: translateY(100%); } to { transform: translateY(0); } }
+    @keyframes slidein { from { transform: translateX(100%); } to { transform: none; } }
+    @media (prefers-reduced-motion: reduce) { * { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; } .animate-spin { animation-duration: 1s !important; } }
     @keyframes spin { to { transform: rotate(360deg); } }
     @keyframes macroFocusPulse {
       0%   { transform: scale(1.4); opacity: 0; }
@@ -106,6 +108,51 @@
     };
 
     // ====================== HELPERS ======================
+    // ====================== LAYOUT ======================
+    // Two layouts, one component tree. Narrow: one column and a tab bar. Wide
+    // (600 px and up, such as an unfolded phone): the main figures or a list on
+    // the left, the detail on the right, and sheets that dock on the right.
+    // Folding the phone changes styles only. Do not give the two layouts
+    // different trees around a sheet or an input, or a fold loses what is in it.
+    // Only a change of width counts: the keyboard changes the height, and the
+    // layout must not flip while the user types.
+    const RAIL = 76;
+    const LayoutCtx = React.createContext(null);
+    const useLayout = () => React.useContext(LayoutCtx);
+    function measureLayout() {
+      const w = document.documentElement.clientWidth, h = window.innerHeight;
+      const split = w >= 600;
+      const rail = split && (w >= 660 || w > h);
+      const room = w - (rail ? RAIL : 0);
+      const left = Math.round(Math.max(230, Math.min(380, room * 0.4)));
+      const margin = Math.max(0, (room - 1180) / 2) + 18;
+      return { w, split, rail, left, roomy: split && h >= 480, panel: Math.round(Math.min(560, room - margin - left - 8)) };
+    }
+    function useMeasuredLayout() {
+      const [l, setL] = useState(measureLayout);
+      useEffect(() => {
+        const f = () => setL(cur => document.documentElement.clientWidth === cur.w ? cur : measureLayout());
+        f(); window.addEventListener('resize', f);
+        return () => window.removeEventListener('resize', f);
+      }, []);
+      return l;
+    }
+    // Bars that float above the page: clear of the tab bar, or beside the rail.
+    const floatPos = (L, side) => ({
+      position: 'fixed', left: (L.rail ? RAIL : 0) + side, right: side,
+      bottom: `calc(${L.rail ? 18 : 84}px + env(safe-area-inset-bottom, 0px))`
+    });
+    // Which rows of a list are open. The newest pick is the one shown beside the
+    // list on a wide screen, so it is also the open row after a fold.
+    function usePicks(first) {
+      const [st, setSt] = useState({ last: first || null, open: first ? { [first]: true } : {} });
+      return {
+        last: st.last, isOpen: (k) => !!st.open[k],
+        show: (k) => setSt(c => ({ last: k, open: { ...c.open, [k]: true } })),
+        toggle: (k) => setSt(c => ({ last: c.open[k] ? c.last : k, open: { ...c.open, [k]: !c.open[k] } })),
+      };
+    }
+
     // Local-date key, never toISOString(): that gives the UTC date, which in
     // Australia is yesterday for most of the evening.
     const dateStr = (d) => `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,'0')}-${String(d.getDate()).padStart(2,'0')}`;
@@ -1739,7 +1786,7 @@ ${packs.join('\n')}
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2026-12-24f-photo-queue';
+    const BUILD_VERSION = '2026-12-29a-fold-layout';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -1963,6 +2010,7 @@ ${packs.join('\n')}
       } catch (_) { res(null); }
     });
     function UpdateBar() {
+      const L = useLayout();
       const [build, setBuild] = useState(null);
       useEffect(() => {
         if (!('serviceWorker' in navigator)) return;
@@ -1990,8 +2038,7 @@ ${packs.join('\n')}
       if (!build) return null;
       return (
         <div style={{
-          position: 'fixed', left: 0, right: 0, bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))',
-          display: 'flex', justifyContent: 'center', zIndex: 40, pointerEvents: 'none'
+          ...floatPos(L, 0), display: 'flex', justifyContent: 'center', zIndex: 40, pointerEvents: 'none'
         }}>
           <div style={{
             pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 12,
@@ -2012,13 +2059,14 @@ ${packs.join('\n')}
     }
 
     function PhotoRecoveryBanner({ beacon, onPick, onDismiss }) {
+      const L = useLayout();
       const isLabel = beacon?.extra?.source?.startsWith('label');
       // Detect if running as installed standalone PWA
       const isStandalone = window.matchMedia?.('(display-mode: standalone)').matches
         || window.navigator.standalone === true;
       return (
         <div style={{
-          position: 'fixed', left: 12, right: 12, bottom: 96,
+          ...floatPos(L, 12),
           background: C.surface, border: `1px solid ${C.accent}`,
           borderRadius: 14, padding: 16,
           boxShadow: '0 8px 24px rgba(0,0,0,0.18)', zIndex: 60,
@@ -2055,6 +2103,7 @@ ${packs.join('\n')}
 
     // ====================== APP ======================
     function App() {
+      const L = useMeasuredLayout();
       const [view, setView] = useState('today');
       const [addOpen, setAddOpen] = useState(false);
       const [addInitialTab, setAddInitialTab] = useState('photo');
@@ -2349,9 +2398,14 @@ ${packs.join('\n')}
       }
 
       return (
-        <div style={{ minHeight: '100vh', color: C.ink, fontFamily: fonts.body, paddingBottom: 110 }} className="safe-top">
+        <LayoutCtx.Provider value={L}>
+        <div style={{
+          minHeight: '100vh', color: C.ink, fontFamily: fonts.body,
+          paddingLeft: `calc(${L.rail ? RAIL : 0}px + env(safe-area-inset-left, 0px))`, paddingRight: 'env(safe-area-inset-right, 0px)',
+          paddingBottom: L.rail ? 24 : 'calc(84px + env(safe-area-inset-bottom, 0px))'
+        }} className="safe-top">
           <ErrorBanner/>
-          <div className="view" key={view} style={{ maxWidth: 600, margin: '0 auto', padding: '20px 18px 0' }}>
+          <div className="view" key={view} style={{ maxWidth: L.split ? 1180 : 600, margin: '0 auto', padding: '14px 18px 0' }}>
             {view === 'today' && (
               <TodayView profile={profile} targets={targets} totals={totals} log={todayLog}
                 date={viewDate} isToday={viewDate === today}
@@ -2465,6 +2519,7 @@ ${packs.join('\n')}
             />
           )}
         </div>
+        </LayoutCtx.Provider>
       );
     }
 
@@ -2477,17 +2532,16 @@ ${packs.join('\n')}
       });
       const preview = calcTargets(data);
       return (
-        <div style={{ minHeight: '100vh', padding: '40px 24px' }} className="safe-top">
+        <div style={{ minHeight: '100vh', padding: '24px 20px' }}>
           <div style={{ maxWidth: 480, margin: '0 auto' }}>
             <div style={{ fontFamily: fonts.display, fontSize: 14, color: C.inkMuted, letterSpacing: '0.08em', textTransform: 'uppercase', marginBottom: 8 }}>
               Macro
             </div>
-            <h1 style={{ fontFamily: fonts.display, fontSize: 44, fontWeight: 500, margin: '0 0 4px', letterSpacing: '-0.03em', lineHeight: 1 }}>
-              Let's set
-              <br/>
+            <h1 style={{ fontFamily: fonts.display, fontSize: 36, fontWeight: 500, margin: '0 0 4px', letterSpacing: '-0.03em', lineHeight: 1 }}>
+              Let's set{' '}
               <span style={{ fontStyle: 'italic', fontWeight: 400 }}>your numbers.</span>
             </h1>
-            <p style={{ color: C.inkMuted, marginTop: 18, marginBottom: 32, lineHeight: 1.5 }}>
+            <p style={{ color: C.inkMuted, marginTop: 10, marginBottom: 20, lineHeight: 1.5 }}>
               Quick profile so we can suggest sensible targets. Adjust any time.
             </p>
 
@@ -2498,15 +2552,11 @@ ${packs.join('\n')}
               <Pills value={data.sex} onChange={(v) => setData({...data, sex: v})}
                 options={[{v:'male',l:'Male'},{v:'female',l:'Female'}]} />
             </Field>
-            <Field label="Age">
-              <NumberInput value={data.age_years} onChange={(v) => setData({...data, age_years: v})} suffix="years"/>
-            </Field>
-            <Field label="Height">
-              <NumberInput value={data.height_cm} onChange={(v) => setData({...data, height_cm: v})} suffix="cm"/>
-            </Field>
-            <Field label="Current weight">
-              <NumberInput value={data.weight_kg} onChange={(v) => setData({...data, weight_kg: v})} suffix="kg" step="0.1"/>
-            </Field>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
+              <Field label="Age"><NumberInput value={data.age_years} onChange={(v) => setData({...data, age_years: v})} suffix="yr" small/></Field>
+              <Field label="Height"><NumberInput value={data.height_cm} onChange={(v) => setData({...data, height_cm: v})} suffix="cm" small/></Field>
+              <Field label="Weight"><NumberInput value={data.weight_kg} onChange={(v) => setData({...data, weight_kg: v})} suffix="kg" step="0.1" small/></Field>
+            </div>
             <Field label="Activity level">
               <Select value={data.activity} onChange={(v) => setData({...data, activity: v})}
                 options={Object.entries(ACTIVITY).map(([k,v]) => ({v:k, l:v.label}))} />
@@ -2547,64 +2597,74 @@ ${packs.join('\n')}
       const hour = new Date().getHours();
       const greet = hour < 12 ? 'Good morning' : hour < 18 ? 'Good afternoon' : 'Good evening';
       const pretitle = isToday ? (profile?.name ? `${greet}, ${profile.name}` : 'Today') : 'Looking back';
-      const navBtn = { ...iconBtnStyle, width: 34, height: 34, flexShrink: 0 };
+      const navBtn = { ...iconBtnStyle, width: 38, height: 38, borderRadius: 19, flexShrink: 0, fontSize: 18 };
+      const L = useLayout();
+      const macros = [
+        { label: 'Protein', value: totals.p, target: t.protein, colour: '#4F6B3F' },
+        { label: 'Carbs', value: totals.c, target: t.carbs, colour: '#B58438' },
+        { label: 'Fat', value: totals.f, target: t.fat, colour: '#8E5A8A' },
+      ];
       return (
-        <div>
-          <div style={{ display: 'flex', alignItems: 'flex-end', gap: 10, marginBottom: 18 }}>
-            <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontSize: 12, color: C.accent, letterSpacing: '0.1em', textTransform: 'uppercase', fontWeight: 600, marginBottom: 4 }}>{pretitle}</div>
-              <h1 className="display" style={{ margin: 0, fontSize: 28, fontWeight: 500, letterSpacing: '-0.025em', lineHeight: 1.1 }}>{formatDay(date)}</h1>
+        <div style={L.split ? { display: 'grid', gridTemplateColumns: `${L.left}px minmax(0, 1fr)`, gap: 16, alignItems: 'start' } : undefined}>
+          <div style={L.split ? { position: 'sticky', top: 'calc(env(safe-area-inset-top, 0px) + 14px)' } : undefined}>
+            <div style={{ display: 'flex', alignItems: 'flex-end', gap: 8, marginBottom: 12 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
+                <div style={{ fontSize: 13, color: C.accent, fontWeight: 600, marginBottom: 2 }}>{pretitle}</div>
+                <h1 className="display" style={{ margin: 0, fontSize: 23, fontWeight: 500, letterSpacing: '-0.025em', lineHeight: 1.1 }}>{L.split || L.w < 400 || !isToday ? formatDayShort(date) : formatDay(date)}</h1>
+              </div>
+              {!isToday && (
+                <button onClick={onToday} style={{ ...navBtn, width: 'auto', padding: '0 12px', fontSize: 13, fontWeight: 600, color: C.accent }}>Today</button>
+              )}
+              <button onClick={onPrev} style={navBtn} aria-label="Previous day">‹</button>
+              <button onClick={onNext} disabled={isToday} style={{ ...navBtn, opacity: isToday ? 0.3 : 1 }} aria-label="Next day">›</button>
             </div>
-            {!isToday && (
-              <button onClick={onToday} style={{ ...navBtn, width: 'auto', padding: '0 12px', fontSize: 12, fontWeight: 600, color: C.accent }}>Today</button>
-            )}
-            <button onClick={onPrev} style={navBtn} aria-label="Previous day">‹</button>
-            <button onClick={onNext} disabled={isToday} style={{ ...navBtn, opacity: isToday ? 0.3 : 1 }} aria-label="Next day">›</button>
-          </div>
-          <div style={cardStyle}>
-            <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', marginBottom: 18 }}>
-              <div>
-                <div style={mutedStyle}>Calories</div>
-                <div className="num display" style={{ fontSize: 56, fontWeight: 500, lineHeight: 1, marginTop: 4 }}>
-                  {Math.round(totals.cal).toLocaleString()}
+            <div style={cardStyle}>
+              <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 10, marginBottom: 12 }}>
+                <div>
+                  <div style={mutedStyle}>Calories</div>
+                  <div style={{ marginTop: 2, whiteSpace: L.split ? undefined : 'nowrap' }}>
+                    <span className="num display" style={{ fontSize: L.roomy ? 52 : (L.split ? 36 : 40), fontWeight: 500, lineHeight: 1 }}>
+                      {Math.round(totals.cal).toLocaleString()}
+                    </span>
+                    <span style={{ fontSize: 14, color: C.inkMuted, display: L.split ? 'block' : undefined, marginTop: 4 }}>
+                      {' '}of <span className="num">{t.calories.toLocaleString()}</span>
+                    </span>
+                  </div>
                 </div>
-                <div style={{ fontSize: 14, color: C.inkMuted, marginTop: 4 }}>
-                  of <span className="num">{t.calories.toLocaleString()}</span>
+                <div style={{ textAlign: 'right' }}>
+                  <div style={mutedStyle}>{remaining >= 0 ? 'Remaining' : 'Over by'}</div>
+                  <div className="num display" style={{ fontSize: 28, fontWeight: 500, color: remaining >= 0 ? C.ink : C.red, marginTop: 2, lineHeight: 1.1 }}>
+                    {Math.abs(Math.round(remaining)).toLocaleString()}
+                  </div>
                 </div>
               </div>
-              <div style={{ textAlign: 'right' }}>
-                <div style={mutedStyle}>{remaining >= 0 ? 'Remaining' : 'Over by'}</div>
-                <div className="num display" style={{ fontSize: 28, fontWeight: 500, color: remaining >= 0 ? C.ink : C.red, marginTop: 4 }}>
-                  {Math.abs(Math.round(remaining)).toLocaleString()}
-                </div>
+              <ProgressBar value={calPct} colour={remaining >= 0 ? C.accent : C.red} thick/>
+              <div style={{ display: 'grid', gridTemplateColumns: L.split ? '1fr' : 'repeat(3, minmax(0, 1fr))', gap: L.split && !L.roomy ? 8 : 14, marginTop: L.roomy ? 20 : 12 }}>
+                {macros.map(m => <MacroRow key={m.label} {...m} stacked={!L.split}/>)}
               </div>
-            </div>
-            <ProgressBar value={calPct} colour={remaining >= 0 ? C.accent : C.red} thick/>
-            <div style={{ display: 'grid', gap: 14, marginTop: 22 }}>
-              <MacroRow label="Protein" value={totals.p} target={t.protein} colour="#4F6B3F"/>
-              <MacroRow label="Carbs" value={totals.c} target={t.carbs} colour="#B58438"/>
-              <MacroRow label="Fat" value={totals.f} target={t.fat} colour="#8E5A8A"/>
             </div>
           </div>
 
-          <SectionHeader>{isToday ? "Today's food" : 'Food that day'}</SectionHeader>
-          <PendingPhotos date={date}/>
-          {log.length === 0 ? (
-            <div style={{ ...cardStyle, textAlign: 'center', color: C.inkMuted, padding: '32px 20px' }}>
-              Nothing logged yet. Tap <b style={{color: C.ink}}>+</b> to add.
-            </div>
-          ) : (
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-              {[...log].reverse().map(e => (
-                <FoodRow key={e.id} entry={e}
-                  onDelete={() => onDelete(e.id)}
-                  onEdit={() => onEdit(e)}
-                  isFav={isFavourite(e)}
-                  onToggleFav={() => onToggleFavourite(e)}
-                />
-              ))}
-            </div>
-          )}
+          <div>
+            <SectionHeader>{isToday ? "Today's food" : 'Food that day'}</SectionHeader>
+            <PendingPhotos date={date}/>
+            {log.length === 0 ? (
+              <div style={{ ...cardStyle, textAlign: 'center', color: C.inkMuted, padding: '32px 20px' }}>
+                Nothing logged yet. Tap <b style={{color: C.ink}}>+</b> to add.
+              </div>
+            ) : (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                {[...log].reverse().map(e => (
+                  <FoodRow key={e.id} entry={e}
+                    onDelete={() => onDelete(e.id)}
+                    onEdit={() => onEdit(e)}
+                    isFav={isFavourite(e)}
+                    onToggleFav={() => onToggleFavourite(e)}
+                  />
+                ))}
+              </div>
+            )}
+          </div>
         </div>
       );
     }
@@ -2645,14 +2705,16 @@ ${packs.join('\n')}
       );
     }
 
-    function MacroRow({ label, value, target, colour }) {
+    // One macro against its target. Stacked puts the figure under the label, so
+    // three fit side by side.
+    function MacroRow({ label, value, target, colour, stacked }) {
       const pct = target > 0 ? Math.min(100, (value / target) * 100) : 0;
       const over = value > target;
       return (
         <div>
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'baseline', marginBottom: 6 }}>
-            <span style={{ fontSize: 14, color: C.inkMuted, textTransform: 'uppercase', letterSpacing: '0.06em' }}>{label}</span>
-            <span className="num" style={{ fontSize: 15 }}>
+          <div style={{ display: 'flex', flexDirection: stacked ? 'column' : 'row', justifyContent: 'space-between', alignItems: stacked ? 'flex-start' : 'baseline', marginBottom: 6 }}>
+            <span style={{ fontSize: stacked ? 13 : 14, color: C.inkMuted }}>{label}</span>
+            <span className="num" style={{ fontSize: 15, whiteSpace: 'nowrap' }}>
               <b>{Math.round(value)}</b>
               <span style={{ color: C.inkSoft }}> / {target}g</span>
             </span>
@@ -2671,10 +2733,12 @@ ${packs.join('\n')}
     }
 
     function FoodRow({ entry, onDelete, onEdit, isFav, onToggleFav }) {
-      const lines = portionLines(entry.portion);
-      const isList = lines.length > 1;
+      // One line of detail, cut at two lines. The full list is in the editor.
+      const detail = [portionLines(entry.portion).join(', '), entry.portionVisual && `about ${entry.portionVisual}`].filter(Boolean).join(', ');
       const contentRef = useRef(null);
       const [open, setOpen] = useState(false);
+      // The red layer is hidden at rest, or a line of it shows at the row's edge.
+      const [reveal, setReveal] = useState(false);
       const drag = useRef({ startX: 0, startY: 0, startOffset: 0, dir: null, moved: false, dragging: false, lastOffset: 0 });
       const DELETE_W = 88;
       const COMMIT = 36;
@@ -2708,6 +2772,7 @@ ${packs.join('\n')}
           drag.current.dir = Math.abs(dx) > Math.abs(dy) ? 'h' : 'v';
         }
         if (drag.current.dir !== 'h') return;
+        if (!drag.current.moved) setReveal(true);
         drag.current.moved = true;
         const next = Math.max(-DELETE_W, Math.min(0, drag.current.startOffset + dx));
         drag.current.lastOffset = next;
@@ -2744,7 +2809,7 @@ ${packs.join('\n')}
       return (
         <div style={{
           position: 'relative', overflow: 'hidden', borderRadius: 14,
-          background: C.red
+          border: `1px solid ${C.line}`, background: C.surface
         }}>
           {/* Delete background layer. Two taps: the first turns it into "Sure?" */}
           <ConfirmDelete
@@ -2752,7 +2817,7 @@ ${packs.join('\n')}
             stopPropagation
             ariaLabel="Delete entry"
             style={{
-              position: 'absolute', right: 0, top: 0, bottom: 0, width: DELETE_W,
+              position: 'absolute', right: 0, top: 0, bottom: 0, width: DELETE_W, visibility: reveal ? 'visible' : 'hidden',
               background: C.red, border: 'none', color: 'white',
               fontFamily: fonts.body, fontSize: 14, fontWeight: 500,
               display: 'flex', alignItems: 'center', justifyContent: 'center',
@@ -2770,47 +2835,36 @@ ${packs.join('\n')}
             onTouchMove={onTouchMove}
             onTouchEnd={onTouchEnd}
             onClick={handleClick}
+            onTransitionEnd={() => { if (!open) setReveal(false); }}
             style={{
-              background: C.surface, border: `1px solid ${C.line}`, borderRadius: 14,
-              padding: 14, display: 'flex', alignItems: 'flex-start', gap: 12,
+              background: C.surface,
+              padding: '10px 12px 10px 14px', display: 'flex', alignItems: 'center', gap: 12,
               position: 'relative', touchAction: 'pan-y', cursor: 'pointer',
               willChange: 'transform'
             }}
           >
             <div style={{ flex: 1, minWidth: 0 }}>
-              <div style={{ fontWeight: 500, marginBottom: 2, display: 'flex', alignItems: 'flex-start', gap: 6, flexWrap: 'wrap' }}>
-                <span style={{ wordBreak: 'break-word', overflowWrap: 'anywhere' }}>{entry.name}</span>
-                {isFav && <span style={{ color: C.accent, fontSize: 13, lineHeight: '20px' }}>★</span>}
+              <div style={{ fontWeight: 500, lineHeight: 1.3, overflowWrap: 'anywhere' }}>
+                {entry.name}{isFav && <span style={{ color: C.accent, fontSize: 13 }}> ★</span>}
               </div>
-              {lines.length > 0 && (
-                isList ? (
-                  <ul style={{ margin: '4px 0 6px', paddingLeft: 16, fontSize: 12, color: C.inkSoft, lineHeight: 1.5, fontStyle: 'italic' }}>
-                    {lines.map((l, i) => <li key={i} style={{ wordBreak: 'break-word', overflowWrap: 'anywhere' }}>{l}</li>)}
-                  </ul>
-                ) : (
-                  <div style={{ fontSize: 12, color: C.inkSoft, marginTop: 2, marginBottom: 4, fontStyle: 'italic', wordBreak: 'break-word', overflowWrap: 'anywhere', lineHeight: 1.4 }}>
-                    {lines[0]}
-                  </div>
-                )
+              {detail && (
+                <div style={{
+                  fontSize: 12, color: C.inkMuted, marginTop: 2, lineHeight: 1.4, overflowWrap: 'anywhere',
+                  display: '-webkit-box', WebkitLineClamp: 2, WebkitBoxOrient: 'vertical', overflow: 'hidden'
+                }}>{detail}</div>
               )}
               {entry.unchecked && (
-                <div style={{ fontSize: 12, color: C.accent, fontWeight: 500, marginTop: 2, marginBottom: 2 }}>New estimate. Tap to check it.</div>
+                <div style={{ fontSize: 12, color: C.accent, fontWeight: 500, marginTop: 2 }}>New estimate. Tap to check it.</div>
               )}
-              {entry.portionVisual && (
-                <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 2, marginBottom: 2 }}>
-                  About {entry.portionVisual}
-                </div>
-              )}
-              <div className="num display" style={{ fontSize: 20, fontWeight: 500, marginTop: 6, marginBottom: 2 }}>
-                {Math.round(entry.calories)} <span style={{ fontSize: 11, color: C.inkSoft, fontFamily: fonts.body }}>kcal</span>
-              </div>
-              <div style={{ fontSize: 12, color: C.inkMuted }} className="num">
+              <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 2 }} className="num">
                 P {Math.round(entry.protein)}g · C {Math.round(entry.carbs)}g · F {Math.round(entry.fat)}g
               </div>
             </div>
-            <button onClick={(e) => { e.stopPropagation(); onEdit(); }} style={{
-              ...iconBtnStyle, width: 30, height: 30, marginTop: 2, flexShrink: 0
-            }} aria-label="Edit">
+            <div className="num display" style={{ fontSize: 20, fontWeight: 500, textAlign: 'right', lineHeight: 1.1, flexShrink: 0 }}>
+              {Math.round(entry.calories)}
+              <div style={{ fontSize: 11, color: C.inkSoft, fontFamily: fonts.body, letterSpacing: 0 }}>kcal</div>
+            </div>
+            <button onClick={(e) => { e.stopPropagation(); onEdit(); }} style={{ ...iconBtnStyle, flexShrink: 0 }} aria-label="Edit">
               <IconPencil size={13}/>
             </button>
           </div>
@@ -2819,6 +2873,53 @@ ${packs.join('\n')}
     }
 
     const IconPencil = (p) => (<svg {...SvgBase(p)}><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>);
+
+    // ====================== SHEET ======================
+    // The one shell for Add food and Edit entry. Narrow: slides up from the
+    // bottom. Wide: docks on the right, so the day's figures stay in view. The
+    // title row and the footer stay put while the middle scrolls. `date` sits in
+    // the title row to save a line.
+    function Sheet({ title, brief, date, onDate, actions, onClose, onScrim, footer, children }) {
+      const L = useLayout();
+      const slim = (L.split ? L.panel : L.w) < 380;
+      return (
+        <div onClick={onScrim} style={{
+          position: 'fixed', inset: 0, zIndex: 50, display: 'flex',
+          background: L.split ? 'rgba(27,24,21,0.14)' : 'rgba(27,24,21,0.4)',
+          alignItems: L.split ? 'stretch' : 'flex-end', justifyContent: L.split ? 'flex-end' : 'center'
+        }}>
+          <div role="dialog" aria-label={title} onClick={(e) => e.stopPropagation()} style={{
+            background: C.bg, display: 'flex', flexDirection: 'column', boxSizing: 'border-box', minWidth: 0,
+            ...(L.split ? {
+              width: `calc(${L.panel}px + env(safe-area-inset-right, 0px))`, paddingRight: 'env(safe-area-inset-right, 0px)',
+              paddingTop: 'env(safe-area-inset-top, 0px)', borderRadius: '20px 0 0 20px',
+              boxShadow: '-10px 0 36px rgba(27,24,21,0.18)', animation: 'slidein 0.25s ease-out'
+            } : {
+              width: '100%', maxWidth: 600, maxHeight: '94vh', borderRadius: '20px 20px 0 0', animation: 'slideup 0.3s ease-out'
+            })
+          }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: slim ? 6 : 8, padding: '14px 18px 10px' }}>
+              <h2 className="display" style={{ margin: 0, fontSize: 23, fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>{slim && brief ? brief : title}</h2>
+              <input type="date" value={date} onChange={(e) => onDate(e.target.value)} aria-label="Date"
+                style={{
+                  marginLeft: 'auto', flexShrink: 0, height: 36, padding: slim ? '0 8px' : '0 10px', borderRadius: 18, boxSizing: 'border-box',
+                  background: date === todayStr() ? C.surface : C.accentSoft, border: `1px solid ${date === todayStr() ? C.line : C.accent}`,
+                  fontFamily: fonts.body, fontSize: slim ? 13 : 14, color: C.ink, outline: 'none'
+                }}/>
+              {actions}
+              <button onClick={onClose} aria-label="Close" style={{ ...iconBtnStyle, width: 36, height: 36, flexShrink: 0 }}><IconX size={18}/></button>
+            </div>
+            <div style={{
+              flex: 1, minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain',
+              padding: '0 18px', paddingBottom: footer ? 6 : 'calc(20px + env(safe-area-inset-bottom, 0px))'
+            }}>{children}</div>
+            {footer && (
+              <div style={{ borderTop: `1px solid ${C.line}`, padding: '10px 18px', paddingBottom: 'calc(12px + env(safe-area-inset-bottom, 0px))' }}>{footer}</div>
+            )}
+          </div>
+        </div>
+      );
+    }
 
     // ====================== ADD SHEET ======================
     function AddSheet({ onClose, onSave, onQuick, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite, initialTab, initialFile, initialDate }) {
@@ -2841,47 +2942,18 @@ ${packs.join('\n')}
       }, []);
 
       return (
-        <div onClick={() => { if (!hold) onClose(); }} style={{ position: 'fixed', inset: 0, background: 'rgba(27,24,21,0.4)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 50 }}>
-          <div onClick={(e) => e.stopPropagation()} style={{
-            background: C.bg, width: '100%', maxWidth: 600,
-            borderRadius: '20px 20px 0 0', padding: '12px 18px 28px',
-            maxHeight: '92vh', overflowY: 'auto',
-            animation: 'slideup 0.3s ease-out',
-            paddingBottom: 'calc(28px + env(safe-area-inset-bottom, 0))'
-          }}>
-            <div style={{ width: 36, height: 4, background: C.line, borderRadius: 2, margin: '6px auto 16px' }}/>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-              <h2 className="display" style={{ margin: 0, fontSize: 28, fontWeight: 500 }}>Add food</h2>
-              <button onClick={onClose} style={iconBtnStyle}><IconX size={18}/></button>
-            </div>
-
-            <div style={{
-              display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px',
-              background: C.surface, border: `1px solid ${C.line}`, borderRadius: 10,
-              marginBottom: 14
-            }}>
-              <IconCalendar size={15}/>
-              <span style={{ fontSize: 12, color: C.inkMuted, textTransform: 'uppercase', letterSpacing: '0.06em', fontWeight: 500 }}>Logging to</span>
-              <input type="date" value={logDate} onChange={(e) => setLogDate(e.target.value)}
-                style={{
-                  flex: 1, background: 'transparent', border: 'none', outline: 'none',
-                  fontFamily: fonts.body, fontSize: 14, color: C.ink, padding: 0
-                }}/>
-              {logDate !== todayStr() && (
-                <button onClick={() => setLogDate(todayStr())} style={{
-                  background: 'transparent', border: 'none', color: C.accent,
-                  fontSize: 12, padding: 0, fontWeight: 500
-                }}>Today</button>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 18 }}>
+        <Sheet title={logDate === todayStr() ? 'Add food' : 'Add to'} brief="Add" date={logDate} onDate={setLogDate}
+          onClose={onClose} onScrim={() => { if (!hold) onClose(); }}
+          actions={logDate !== todayStr() && (
+            <button onClick={() => setLogDate(todayStr())} style={{ background: 'transparent', border: 'none', color: C.accent, fontSize: 13, padding: '8px 2px', fontWeight: 600 }}>Today</button>
+          )}>
+            <div style={{ display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 14 }}>
               {[{v:'photo',l:'Photo'},{v:'label',l:'Label'},{v:'manual',l:'Describe'},{v:'saved',l:'Saved'}].map(o => (
                 <button key={o.v} onClick={() => { setOpened(null); setTab(o.v); }} style={{
-                  flex: 1, border: 'none', padding: '10px 8px', borderRadius: 7,
+                  flex: 1, border: 'none', padding: '10px 4px', borderRadius: 7,
                   background: tab === o.v ? C.ink : 'transparent',
                   color: tab === o.v ? C.bg : C.inkMuted,
-                  fontWeight: tab === o.v ? 500 : 400, fontSize: 13
+                  fontWeight: tab === o.v ? 500 : 400, fontSize: 14
                 }}>{o.l}</button>
               ))}
             </div>
@@ -2894,8 +2966,7 @@ ${packs.join('\n')}
             {tab === 'label' && <PhotoTab key="label" onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="label" onHold={setHold}/>}
             {tab === 'manual' && <ManualTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} onHold={setHold}/>}
             {tab === 'saved' && <SavedTab key={opened ? 'opened' : 'list'} initialItem={opened} onLog={(item, n) => onQuick(item, n, logDate)} onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} favourites={favourites} logs={logs} onRemoveFavourite={onRemoveFavourite} onUpsertFavourite={onUpsertFavourite}/>}
-          </div>
-        </div>
+        </Sheet>
       );
     }
 
@@ -2910,8 +2981,8 @@ ${packs.join('\n')}
         : ranked.slice(0, 6);
       if (!ranked.length) return null;
       return (
-        <div style={{ marginTop: 22 }}>
-          <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 8, fontWeight: 500 }}>Or log a usual meal</div>
+        <div style={{ marginTop: 16 }}>
+          <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 6, fontWeight: 500 }}>Or log a usual meal</div>
           <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search all your meals"
             style={{
               width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, background: C.surface,
@@ -2930,11 +3001,11 @@ ${packs.join('\n')}
 
     // Confirms a one-tap log and offers the way back. Goes away by itself.
     function AddedBar({ added, onUndo, onDone }) {
+      const L = useLayout();
       useEffect(() => { const t = setTimeout(onDone, 7000); return () => clearTimeout(t); }, []);
       return (
         <div style={{
-          position: 'fixed', left: 12, right: 12, bottom: 'calc(96px + env(safe-area-inset-bottom, 0px))',
-          display: 'flex', justifyContent: 'center', zIndex: 41, pointerEvents: 'none'
+          ...floatPos(L, 12), display: 'flex', justifyContent: 'center', zIndex: 41, pointerEvents: 'none'
         }}>
           <div role="status" style={{
             pointerEvents: 'auto', display: 'flex', alignItems: 'center', gap: 12, maxWidth: '100%',
@@ -3058,26 +3129,19 @@ ${packs.join('\n')}
     // Tap the name to open and edit. The buttons log it at once: half, double, or one.
     function SavedRow({ item, isFav, star, onPick, onRemove, onLog }) {
       const chip = {
-        ...iconBtnStyle, width: 36, height: 36, padding: 0, background: C.bg, color: C.ink,
+        ...iconBtnStyle, width: 38, height: 38, borderRadius: 19, background: C.bg, color: C.ink,
         fontSize: 14, fontWeight: 500, fontFamily: fonts.body, flexShrink: 0
       };
       return (
         <div style={{
           background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12,
-          padding: 12, display: 'flex', alignItems: 'center', gap: 10
+          padding: '8px 10px 8px 12px', display: 'flex', alignItems: 'center', gap: 6
         }}>
-          <PhotoThumb item={item} size={44} radius={8} empty={
-            <div style={{
-              width: 44, height: 44, borderRadius: 8, flexShrink: 0,
-              background: C.bg, border: `1px solid ${C.line}`,
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              color: C.inkSoft, fontSize: 10, fontFamily: fonts.display
-            }}>·</div>
-          }/>
+          {hasPhoto(item) && <PhotoThumb item={item} size={40} radius={8}/>}
           <div onClick={onPick} style={{ flex: 1, minWidth: 0, cursor: 'pointer' }}>
             <div style={{ fontWeight: 500, fontSize: 14, wordBreak: 'break-word', overflowWrap: 'anywhere', lineHeight: 1.3 }}>{item.name}{star && <span style={{ color: C.accent, fontSize: 12 }}> ★</span>}</div>
             <div className="num" style={{ fontSize: 12, color: C.inkMuted, marginTop: 2 }}>
-              {Math.round(item.calories)} kcal · P {Math.round(item.protein)} · C {Math.round(item.carbs)} · F {Math.round(item.fat)}
+              {Math.round(item.calories)} kcal · P{Math.round(item.protein)} C{Math.round(item.carbs)} F{Math.round(item.fat)}
             </div>
           </div>
           <button onClick={() => onLog(0.5)} style={chip} aria-label={`Log half of ${item.name}`}>½</button>
@@ -3662,41 +3726,46 @@ Return ONLY a JSON object (no markdown, no preamble):
       };
 
       return (
-        <div onClick={onClose} style={{ position: 'fixed', inset: 0, background: 'rgba(27,24,21,0.4)', display: 'flex', alignItems: 'flex-end', justifyContent: 'center', zIndex: 50 }}>
-          <div onClick={(e) => e.stopPropagation()} style={{
-            background: C.bg, width: '100%', maxWidth: 600,
-            borderRadius: '20px 20px 0 0', padding: '12px 18px 28px',
-            maxHeight: '92vh', overflowY: 'auto',
-            animation: 'slideup 0.3s ease-out',
-            paddingBottom: 'calc(28px + env(safe-area-inset-bottom, 0))'
-          }}>
-            <div style={{ width: 36, height: 4, background: C.line, borderRadius: 2, margin: '6px auto 16px' }}/>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14 }}>
-              <h2 className="display" style={{ margin: 0, fontSize: 28, fontWeight: 500 }}>Edit entry</h2>
-              <div style={{ display: 'flex', gap: 6 }}>
-                <button onClick={onToggleFav} style={{
-                  ...iconBtnStyle, color: isFav ? C.accent : C.inkMuted,
-                  background: isFav ? C.accentSoft : C.bg,
-                  borderColor: isFav ? C.accent : C.line
-                }} aria-label="Favourite">
-                  <span style={{ fontSize: 16, lineHeight: 1 }}>{isFav ? '★' : '☆'}</span>
-                </button>
-                <button onClick={onClose} style={iconBtnStyle}><IconX size={18}/></button>
+        <Sheet title="Edit" brief="Edit" date={newDate} onDate={setNewDate} onClose={onClose} onScrim={onClose}
+          actions={
+            <button onClick={onToggleFav} style={{
+              ...iconBtnStyle, width: 36, height: 36, flexShrink: 0, color: isFav ? C.accent : C.inkMuted,
+              background: isFav ? C.accentSoft : C.bg,
+              borderColor: isFav ? C.accent : C.line
+            }} aria-label="Favourite">
+              <span style={{ fontSize: 16, lineHeight: 1 }}>{isFav ? '★' : '☆'}</span>
+            </button>
+          }
+          footer={
+            <>
+              {recalcErr === 'NO_KEY' && <ApiKeyPrompt onSet={onSetApiKey}/>}
+              {recalcErr && recalcErr !== 'NO_KEY' && (
+                <>
+                  <div style={{ ...errBox, padding: 10 }}><IconAlert size={16}/><span>Recalc failed: {recalcErr}. Save anyway?</span></div>
+                  <button onClick={() => { setRecalcErr(null); finishSave(); }} style={{ ...secondaryBtn, margin: '8px 0' }}>Save without recalculating</button>
+                </>
+              )}
+              <div style={{ display: 'flex', gap: 8 }}>
+                {!confirmDelete ? (
+                  <>
+                    <button onClick={() => setConfirmDelete(true)} aria-label="Delete entry" style={{ ...secondaryBtn, marginTop: 0, width: 52, flexShrink: 0, padding: 0, color: C.red, display: 'flex', alignItems: 'center', justifyContent: 'center' }}><IconTrash size={17}/></button>
+                    <button onClick={handleSave} disabled={recalcing} style={{
+                      ...primaryBtn, marginTop: 0, opacity: recalcing ? 0.6 : 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
+                    }}>
+                      {recalcing && <IconLoader size={16}/>}
+                      {recalcing ? 'Recalculating...' : (willRecalcOnSave ? 'Save & recalculate macros' : 'Save changes')}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button onClick={onDelete} style={{ ...primaryBtn, marginTop: 0, background: C.red, flex: 1 }}>Confirm delete</button>
+                    <button onClick={() => setConfirmDelete(false)} style={{ ...secondaryBtn, marginTop: 0, flex: 1 }}>Cancel</button>
+                  </>
+                )}
               </div>
-            </div>
-
-            {hasPhoto(entry) && <EntryPhoto item={entry} maxHeight={200}/>}
-
-            <div style={{
-              display: 'flex', alignItems: 'center', gap: 10, padding: '10px 14px',
-              background: C.surface, border: `1px solid ${C.line}`, borderRadius: 10,
-              marginBottom: 14
-            }}>
-              <IconCalendar size={15}/>
-              <span style={{ fontSize: 12, color: C.inkMuted, textTransform: 'uppercase', letterSpacing: '0.06em', fontWeight: 500 }}>Date</span>
-              <input type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)}
-                style={{ flex: 1, background: 'transparent', border: 'none', outline: 'none', fontFamily: fonts.body, fontSize: 14, color: C.ink, padding: 0 }}/>
-            </div>
+            </>
+          }>
+            {hasPhoto(entry) && <EntryPhoto item={entry} maxHeight={130}/>}
 
             {canRescale && (
               <LabelRescaler
@@ -3705,8 +3774,8 @@ Return ONLY a JSON object (no markdown, no preamble):
                 currentPortion={updates.portion}/>
             )}
 
-            <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 18, marginBottom: 16 }}>
-              <input value={updates.name} onChange={(e) => setUpdates({...updates, name: e.target.value})}
+            <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginBottom: 12 }}>
+              <input value={updates.name} aria-label="Name" onChange={(e) => setUpdates({...updates, name: e.target.value})}
                 style={{ background: 'transparent', border: 'none', width: '100%', fontFamily: fonts.display, fontSize: 22, fontWeight: 500, color: C.ink, outline: 'none', letterSpacing: '-0.02em' }}/>
               <textarea value={updates.portion} onChange={(e) => setUpdates({...updates, portion: e.target.value})}
                 placeholder={recalcMode === 'label' ? "Notes (optional)" : "Serving size or ingredients (one per line)"}
@@ -3727,14 +3796,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                   Text saved as-is. To change macros, use the re-scale widget above.
                 </div>
               )}
-              <div style={{ marginTop: 12, paddingTop: 14, borderTop: `1px solid ${C.line}` }}>
-                <NumEdit label="Calories" value={updates.calories} onChange={(v) => setUpdates({...updates, calories: v})} suffix="kcal" big fullWidth/>
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12, marginTop: 14 }}>
-                <NumEdit label="Protein" value={updates.protein} onChange={(v) => setUpdates({...updates, protein: v})} suffix="g"/>
-                <NumEdit label="Carbs" value={updates.carbs} onChange={(v) => setUpdates({...updates, carbs: v})} suffix="g"/>
-                <NumEdit label="Fat" value={updates.fat} onChange={(v) => setUpdates({...updates, fat: v})} suffix="g"/>
-              </div>
+              <MacroFields v={updates} set={setUpdates}/>
             </div>
 
             {entry.unchecked && entry.questions && entry.questions.length > 0 && (
@@ -3750,13 +3812,10 @@ Return ONLY a JSON object (no markdown, no preamble):
             )}
 
             {/* Adjust by comment: natural-language correction, AI recalculates */}
-            <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 16, marginBottom: 16 }}>
-              <div style={{ fontSize: 13, fontWeight: 500, color: C.ink, marginBottom: 4 }}>Adjust with a comment</div>
-              <div style={{ fontSize: 12, color: C.inkSoft, marginBottom: 10, lineHeight: 1.45 }}>
-                Describe a change in plain words and Claude updates the numbers. e.g. "actually two servings", "add a tbsp of olive oil", "no dressing".
-              </div>
+            <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginBottom: 12 }}>
+              <div style={{ fontSize: 13, fontWeight: 500, color: C.ink, marginBottom: 8 }}>Adjust with a comment</div>
               <textarea value={comment} onChange={(e) => setComment(e.target.value)}
-                placeholder="What should change?"
+                placeholder='What should change? "Actually two servings", "no dressing"'
                 rows="2"
                 style={{
                   width: '100%', padding: '10px 12px', borderRadius: 8,
@@ -3765,7 +3824,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                   resize: 'vertical', fontFamily: fonts.body, lineHeight: 1.4
                 }}/>
               <button onClick={applyComment} disabled={!comment.trim() || commenting}
-                style={{ ...primaryBtn, background: C.accent, marginTop: 10, opacity: (comment.trim() && !commenting) ? 1 : 0.4, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+                style={{ ...primaryBtn, padding: '11px 18px', background: C.accent, marginTop: 8, opacity: (comment.trim() && !commenting) ? 1 : 0.4, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
                 {commenting && <IconLoader size={15}/>}
                 {commenting ? 'Updating...' : 'Apply comment'}
               </button>
@@ -3782,64 +3841,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               )}
             </div>
 
-            {recalcErr === 'NO_KEY' && (
-              <div style={{ marginBottom: 10 }}><ApiKeyPrompt onSet={onSetApiKey}/></div>
-            )}
-            {recalcErr && recalcErr !== 'NO_KEY' && (
-              <div style={{ ...errBox, marginBottom: 10 }}>
-                <IconAlert size={16}/>
-                <span>Recalc failed: {recalcErr}. Save anyway?</span>
-              </div>
-            )}
-
-            <button onClick={handleSave} disabled={recalcing} style={{
-              ...primaryBtn, opacity: recalcing ? 0.6 : 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
-            }}>
-              {recalcing && <IconLoader size={16}/>}
-              {recalcing ? 'Recalculating...' : (willRecalcOnSave ? 'Save & recalculate macros' : 'Save changes')}
-            </button>
-
-            {recalcErr && recalcErr !== 'NO_KEY' && (
-              <button onClick={() => { setRecalcErr(null); finishSave(); }}
-                style={{ ...secondaryBtn, marginTop: 8 }}>
-                Save without recalculating
-              </button>
-            )}
-
-            {!confirmDelete ? (
-              <button onClick={() => setConfirmDelete(true)} style={{
-                ...secondaryBtn, color: C.red, borderColor: C.red, marginTop: 10
-              }}>Delete entry</button>
-            ) : (
-              <div style={{ marginTop: 10, display: 'flex', gap: 8 }}>
-                <button onClick={onDelete} style={{ ...primaryBtn, marginTop: 0, background: C.red, flex: 1 }}>Confirm delete</button>
-                <button onClick={() => setConfirmDelete(false)} style={{ ...secondaryBtn, marginTop: 0, flex: 1 }}>Cancel</button>
-              </div>
-            )}
-          </div>
-        </div>
-      );
-    }
-
-    function ApiKeyPrompt({ onSet }) {
-      const [k, setK] = useState('');
-      return (
-        <div style={{ background: C.accentSoft, borderRadius: 12, padding: 18, marginBottom: 14 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
-            <IconKey size={16}/>
-            <b style={{ fontSize: 14 }}>Anthropic API key needed</b>
-          </div>
-          <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 12, lineHeight: 1.5 }}>
-            Vision calls (food/label photos) use the Anthropic API. Get a key at <b style={{color: C.ink}}>console.anthropic.com</b>, then paste it here. Stored only on this device.
-          </div>
-          <input type="password" value={k} onChange={(e) => setK(e.target.value)}
-            placeholder="sk-ant-..."
-            style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, fontSize: 14, marginBottom: 10, background: C.surface, boxSizing: 'border-box' }}/>
-          <button onClick={() => k && onSet(k)} disabled={!k}
-            style={{ ...primaryBtn, background: C.accent, marginTop: 0, opacity: k ? 1 : 0.4 }}>
-            Save key
-          </button>
-        </div>
+        </Sheet>
       );
     }
 
@@ -3866,6 +3868,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     };
 
     function InAppCamera({ onCapture, onCancel }) {
+      const L = useLayout();
       const videoRef = useRef(null);
       const streamRef = useRef(null);
       const [cams, setCams] = useState([]);
@@ -4021,7 +4024,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       };
 
       return (
-        <div style={{ position: 'fixed', inset: 0, background: '#000', zIndex: 9999, display: 'flex', flexDirection: 'column' }}>
+        <div style={{ position: 'fixed', inset: 0, background: '#000', zIndex: 9999, display: 'flex', flexDirection: L.rail ? 'row' : 'column' }}>
           {err ? (
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#fff', padding: 24, textAlign: 'center', gap: 16 }}>
               <div style={{ fontSize: 16, fontWeight: 600 }}>Camera unavailable</div>
@@ -4030,7 +4033,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             </div>
           ) : (
             <>
-              <div style={{ flex: 1, position: 'relative', overflow: 'hidden' }} onClick={tapFocus}>
+              <div style={{ flex: 1, minHeight: 0, minWidth: 0, position: 'relative', overflow: 'hidden' }} onClick={tapFocus}>
                 <video ref={videoRef} playsInline muted autoPlay style={{ width: '100%', height: '100%', objectFit: 'contain', background: '#000' }}/>
                 {!ready && (
                   <div style={{ position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#fff', fontSize: 14 }}>Starting camera...</div>
@@ -4047,7 +4050,9 @@ Return ONLY a JSON object (no markdown, no preamble):
                   </div>
                 )}
               </div>
-              <div style={{ padding: '20px 24px 32px', background: '#000', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+              <div style={L.rail
+                ? { padding: '24px 20px', paddingRight: 'calc(20px + env(safe-area-inset-right, 0px))', background: '#000', display: 'flex', flexDirection: 'column-reverse', alignItems: 'center', justifyContent: 'space-between' }
+                : { padding: '14px 24px', paddingBottom: 'calc(20px + env(safe-area-inset-bottom, 0px))', background: '#000', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
                 <button onClick={() => { stopStream(); onCancel(); }} style={{ background: 'transparent', color: '#fff', border: 'none', fontSize: 15, padding: '12px 4px', minWidth: 64, textAlign: 'left' }}>Cancel</button>
                 <button onClick={capture} disabled={!ready || busy} style={{ width: 72, height: 72, borderRadius: 36, background: '#fff', border: '4px solid rgba(255,255,255,0.4)', cursor: 'pointer', opacity: ready && !busy ? 1 : 0.4 }}/>
                 <div style={{ minWidth: 64, textAlign: 'right' }}>
@@ -4355,24 +4360,25 @@ Return ONLY a JSON object (no markdown, no preamble):
                   </div>
                 </>
               )}
-              <div style={{ fontSize: 12, color: C.inkSoft, marginBottom: 18, lineHeight: 1.5 }}>
-                {mode === 'label'
-                  ? 'Photograph the nutrition panel. Claude reads it and you enter how many grams or servings you ate.'
-                  : 'Photograph the meal itself. Claude estimates portion size and macros.'}
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button onClick={() => launch('camera')} style={cameraBtn}>
+                  <IconCamera size={22} sw={2}/>
+                  <span>Take photo</span>
+                </button>
+                <button onClick={() => launch('file')} style={libraryBtn}>
+                  <IconImage size={16}/>
+                  <span>Choose file</span>
+                </button>
               </div>
-
-              <button onClick={() => launch('camera')} style={cameraBtn}>
-                <IconCamera size={22} sw={2}/>
-                <span>Take photo</span>
-              </button>
-              <button onClick={() => launch('file')} style={libraryBtn}>
-                <IconImage size={15}/>
-                <span>Choose from file</span>
-              </button>
+              <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 10, lineHeight: 1.45 }}>
+                {mode === 'label'
+                  ? 'Photograph the nutrition panel, then enter the grams or servings you ate.'
+                  : 'Claude estimates the portion and the macros.'}
+              </div>
             </div>
           ) : (
             <div>
-              <ZoomablePreview src={preview} maxHeight={(result || label) ? (mode === 'label' ? 150 : 140) : (mode === 'label' ? 300 : 240)}/>
+              <ZoomablePreview src={preview} maxHeight={(result || label) ? 120 : (mode === 'label' ? 260 : 220)}/>
               {loading && (
                 <AiStatus label={mode === 'label' ? 'Reading the label' : (corrections.length || result ? 'Refining the estimate' : 'Analysing your food')}/>
               )}
@@ -4780,15 +4786,18 @@ Return ONLY a JSON object (no markdown, no preamble):
 
     function EditableResult({ result, setResult, meta, onSave, showPortion, saveLabel, saving }) {
       // The save button sits ABOVE the card, so a result can be accepted
-      // without scrolling past the editable fields to find it.
+      // without scrolling past the editable fields to find it, and it stays in
+      // view while the card scrolls.
       const saveBtn = (
-        <button onClick={onSave} disabled={saving} style={{
-          ...primaryBtn, marginTop: 0, marginBottom: 12, opacity: saving ? 0.6 : 1,
-          display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
-        }}>
-          {saving && <IconLoader size={16}/>}
-          {saveLabel || 'Add to today'}
-        </button>
+        <div style={{ position: 'sticky', top: 0, zIndex: 2, background: C.bg, paddingBottom: 10 }}>
+          <button onClick={onSave} disabled={saving} style={{
+            ...primaryBtn, marginTop: 0, opacity: saving ? 0.6 : 1,
+            display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
+          }}>
+            {saving && <IconLoader size={16}/>}
+            {saveLabel || 'Add to today'}
+          </button>
+        </div>
       );
       return (
         <div>
@@ -4834,28 +4843,33 @@ Return ONLY a JSON object (no markdown, no preamble):
                 </div>
               </div>
             )}
-            <div style={{ marginTop: 12, paddingTop: 14, borderTop: `1px solid ${C.line}` }}>
-              <NumEdit label="Calories" value={result.calories} onChange={(v) => setResult({...result, calories: v})} suffix="kcal" big fullWidth/>
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 12, marginTop: 14 }}>
-              <NumEdit label="Protein" value={result.protein} onChange={(v) => setResult({...result, protein: v})} suffix="g"/>
-              <NumEdit label="Carbs" value={result.carbs} onChange={(v) => setResult({...result, carbs: v})} suffix="g"/>
-              <NumEdit label="Fat" value={result.fat} onChange={(v) => setResult({...result, fat: v})} suffix="g"/>
-            </div>
+            <MacroFields v={result} set={setResult}/>
           </div>
         </div>
       );
     }
 
-    function NumEdit({ label, value, onChange, suffix, big, fullWidth }) {
+    // The four figures of an entry in one row.
+    function MacroFields({ v, set }) {
       return (
-        <div>
-          <div style={{ fontSize: 12, color: C.inkMuted, textTransform: 'uppercase', letterSpacing: '0.06em', marginBottom: 4 }}>{label}</div>
-          <div style={{ display: 'flex', alignItems: 'baseline', gap: 4 }}>
-            <input type="number" inputMode="decimal" value={value}
+        <div style={{ display: 'grid', gridTemplateColumns: '1.3fr 1fr 1fr 1fr', gap: 12, marginTop: 10, paddingTop: 12, borderTop: `1px solid ${C.line}`, alignItems: 'end' }}>
+          <NumEdit label="Calories" value={v.calories} onChange={(x) => set({ ...v, calories: x })} big/>
+          <NumEdit label="Protein" value={v.protein} onChange={(x) => set({ ...v, protein: x })} suffix="g"/>
+          <NumEdit label="Carbs" value={v.carbs} onChange={(x) => set({ ...v, carbs: x })} suffix="g"/>
+          <NumEdit label="Fat" value={v.fat} onChange={(x) => set({ ...v, fat: x })} suffix="g"/>
+        </div>
+      );
+    }
+
+    function NumEdit({ label, value, onChange, suffix, big }) {
+      return (
+        <div style={{ minWidth: 0 }}>
+          <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 2 }}>{label}</div>
+          <div style={{ display: 'flex', alignItems: 'baseline', gap: 3, borderBottom: `1px solid ${C.line}` }}>
+            <input type="number" inputMode="decimal" value={value} aria-label={label}
               onChange={(e) => onChange(num(e.target.value))}
-              style={{ background: 'transparent', border: 'none', borderBottom: `1px solid ${C.line}`, fontFamily: fonts.num, fontSize: big ? 30 : 17, fontWeight: 500, color: C.ink, outline: 'none', width: '100%', padding: '2px 0', fontVariantNumeric: 'tabular-nums', letterSpacing: big ? '-0.02em' : 'normal' }}/>
-            <span style={{ fontSize: big ? 14 : 13, color: C.inkSoft }}>{suffix}</span>
+              style={{ background: 'transparent', border: 'none', fontFamily: fonts.num, fontSize: big ? 25 : 18, fontWeight: 500, color: C.ink, outline: 'none', width: '100%', minWidth: 0, padding: '3px 0', fontVariantNumeric: 'tabular-nums' }}/>
+            {suffix && <span style={{ fontSize: 13, color: C.inkSoft }}>{suffix}</span>}
           </div>
         </div>
       );
@@ -4880,6 +4894,32 @@ Return ONLY a JSON object (no markdown, no preamble):
         d += ` C ${cp1x.toFixed(2)} ${cp1y.toFixed(2)}, ${cp2x.toFixed(2)} ${cp2y.toFixed(2)}, ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`;
       }
       return d;
+    }
+
+    // Draw a chart at its real width. A fixed width stretched to fit squashed the
+    // text on a narrow screen.
+    function useBoxWidth() {
+      const [el, setEl] = useState(null);
+      const [w, setW] = useState(340);
+      React.useLayoutEffect(() => {
+        if (!el) return;
+        const f = () => setW(Math.max(200, Math.round(el.clientWidth)));
+        f();
+        if (typeof ResizeObserver === 'undefined') return;
+        const ro = new ResizeObserver(f); ro.observe(el);
+        return () => ro.disconnect();
+      }, [el]);
+      return [setEl, w];
+    }
+    // Which date labels fit: clear of the two end labels, and of each other.
+    function fitLabels(ticks, xOf, lo, hi) {
+      let last = lo + 20;
+      return ticks.map(t => {
+        const x = xOf(t.ts);
+        const show = x - last >= 34 && hi - x >= 54;
+        if (show) last = x;
+        return { ...t, x, show };
+      });
     }
 
     // Vertical date gridlines between the two end labels, so a long range has
@@ -4950,11 +4990,12 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function WeightChart({ data, height = 240, goalWeight, domainStart, domainEnd }) {
+    function WeightChart({ data, height = 200, goalWeight, domainStart, domainEnd }) {
       // Declared before the early returns below: hooks cannot sit behind a branch.
       const [sel, setSel] = useState(null);       // selected point, by date string
       const [dragging, setDragging] = useState(false);
       const svgRef = useRef(null);
+      const [box, w] = useBoxWidth();
 
       const useDomain = domainStart != null && domainEnd != null;
       const tsOf = (d) => new Date(d.date + 'T00:00:00').getTime();
@@ -4978,7 +5019,6 @@ Return ONLY a JSON object (no markdown, no preamble):
           </div>
         );
       }
-      const w = 600;
       const pad = { t: 14, r: 14, b: 28, l: 42 };
       const iw = w - pad.l - pad.r;
       const ih = height - pad.t - pad.b;
@@ -5014,7 +5054,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       const lastLabel = useDomain ? fmtTs(lastTs) : view[view.length - 1].label;
 
       const yTicks = [minY, (minY + maxY) / 2, maxY];
-      const xTicks = dateTicks(firstTs, lastTs);
+      const xTicks = fitLabels(dateTicks(firstTs, lastTs), ts => pad.l + ((ts - firstTs) / spanMs) * iw, pad.l, w - pad.r);
       const geom = { w, padL: pad.l, iw, firstTs, spanMs };
 
       const pick = (e) => {
@@ -5024,7 +5064,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       const selPt = sel ? view.find(d => d.date === sel) : null;
 
       return (
-        <div>
+        <div ref={box}>
         <ChartReadout onClear={() => setSel(null)} selected={selPt && {
           dateLabel: new Date(selPt.date + 'T00:00:00').toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }),
           valueLabel: `${selPt.kg.toFixed(1)} kg  ·  avg ${selPt.avg.toFixed(1)}`
@@ -5061,11 +5101,11 @@ Return ONLY a JSON object (no markdown, no preamble):
 
           {/* Date gridlines */}
           {xTicks.map((t, i) => {
-            const x = pad.l + ((t.ts - firstTs) / spanMs) * iw;
+            const x = t.x;
             return (
               <g key={'x'+i}>
                 <line x1={x} y1={pad.t} x2={x} y2={pad.t + ih} stroke={C.line} strokeWidth="1" strokeDasharray="2 5"/>
-                <text x={x} y={height - 8} fontSize="10" fill={C.inkSoft} textAnchor="middle" fontFamily={fonts.body}>{t.label}</text>
+                {t.show && <text x={x} y={height - 8} fontSize="11" fill={C.inkSoft} textAnchor="middle" fontFamily={fonts.body}>{t.label}</text>}
               </g>
             );
           })}
@@ -5099,11 +5139,12 @@ Return ONLY a JSON object (no markdown, no preamble):
     // Daily intake chart: dots for each logged day, a smoothed rolling-average
     // line over them, and a dashed target line. Calories and protein both use
     // this; series points are { date, val, avg }.
-    function IntakeChart({ series, target, height = 240, domainStart, domainEnd, colour = C.accent, targetLabel = 'Target', padFloor = 40, unit = '', formatValue = (v) => Math.round(v).toLocaleString(), emptyLabel = 'Not enough data in this range.' }) {
+    function IntakeChart({ series, target, height = 200, domainStart, domainEnd, colour = C.accent, targetLabel = 'Target', padFloor = 40, unit = '', formatValue = (v) => Math.round(v).toLocaleString(), emptyLabel = 'Not enough data in this range.' }) {
       // Before the early return: hooks cannot sit behind a branch.
       const [sel, setSel] = useState(null);       // selected point, by date string
       const [dragging, setDragging] = useState(false);
       const svgRef = useRef(null);
+      const [box, w] = useBoxWidth();
 
       const useDomain = domainStart != null && domainEnd != null;
       const tsOf = (p) => new Date(p.date + 'T00:00:00').getTime();
@@ -5117,7 +5158,6 @@ Return ONLY a JSON object (no markdown, no preamble):
         );
       }
 
-      const w = 600;
       const pad = { t: 14, r: 14, b: 28, l: 48 };
       const iw = w - pad.l - pad.r;
       const ih = height - pad.t - pad.b;
@@ -5160,7 +5200,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       if (currentSeg.length >= 2) avgSegments.push(currentSeg);
 
       const yTicks = [minY, (minY + maxY) / 2, maxY];
-      const xTicks = dateTicks(firstTs, lastTs);
+      const xTicks = fitLabels(dateTicks(firstTs, lastTs), ts => pad.l + ((ts - firstTs) / spanMs) * iw, pad.l, w - pad.r);
       const geom = { w, padL: pad.l, iw, firstTs, spanMs };
 
       const firstLabel = new Date(firstTs).toLocaleDateString('en-AU', { day: 'numeric', month: 'short' });
@@ -5173,7 +5213,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       const selPt = sel ? dataPts.find(p => p.date === sel) : null;
 
       return (
-        <div>
+        <div ref={box}>
         <ChartReadout onClear={() => setSel(null)} selected={selPt && {
           dateLabel: new Date(selPt.date + 'T00:00:00').toLocaleDateString('en-AU', { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }),
           valueLabel: `${formatValue(selPt.val)}${unit ? ' ' + unit : ''}${selPt.avg !== null ? `  ·  avg ${formatValue(selPt.avg)}` : ''}`
@@ -5208,11 +5248,11 @@ Return ONLY a JSON object (no markdown, no preamble):
 
           {/* Date gridlines */}
           {xTicks.map((t, i) => {
-            const x = pad.l + ((t.ts - firstTs) / spanMs) * iw;
+            const x = t.x;
             return (
               <g key={'x'+i}>
                 <line x1={x} y1={pad.t} x2={x} y2={pad.t + ih} stroke={C.line} strokeWidth="1" strokeDasharray="2 5"/>
-                <text x={x} y={height - 8} fontSize="10" fill={C.inkSoft} textAnchor="middle" fontFamily={fonts.body}>{t.label}</text>
+                {t.show && <text x={x} y={height - 8} fontSize="11" fill={C.inkSoft} textAnchor="middle" fontFamily={fonts.body}>{t.label}</text>}
               </g>
             );
           })}
@@ -5285,7 +5325,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           </div>
           <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginTop: 14, paddingTop: 14, borderTop: `1px solid ${C.line}` }}>
             <div>
-              <div style={{ fontSize: 11, color: C.inkSoft, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Avg (logged days)</div>
+              <div style={{ fontSize: 12, color: C.inkMuted }}>Average, logged days</div>
               <div className="num" style={{ fontSize: 22, fontWeight: 500, marginTop: 2, color: C.ink }}>
                 {fmt(avgAll)} <span style={{ fontSize: 12, color: C.inkMuted, fontWeight: 400 }}>{unit}</span>
               </div>
@@ -5293,7 +5333,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             </div>
             {avgRecent !== null && (
               <div>
-                <div style={{ fontSize: 11, color: C.inkSoft, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Avg (last 14 logged)</div>
+                <div style={{ fontSize: 12, color: C.inkMuted }}>Average, last 14 logged</div>
                 <div className="num" style={{ fontSize: 22, fontWeight: 500, marginTop: 2, color: C.ink }}>
                   {fmt(avgRecent)} <span style={{ fontSize: 12, color: C.inkMuted, fontWeight: 400 }}>{unit}</span>
                 </div>
@@ -5314,6 +5354,11 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [newKg, setNewKg] = useState('');
       const [newDate, setNewDate] = useState(todayStr());
       const [range, setRange] = useState('all'); // shared x-axis range for both charts
+      const L = useLayout();
+      // Two columns on a wide screen. On a narrow one the column wrappers vanish
+      // and `order` puts the charts before the summary cards.
+      const col = L.split ? { minWidth: 0 } : { display: 'contents' };
+      const at = (n) => ({ order: n, minWidth: 0 });
 
       const sorted = useMemo(() => [...weights].sort((a, b) => a.date.localeCompare(b.date)), [weights]);
 
@@ -5592,33 +5637,36 @@ Return ONLY a JSON object (no markdown, no preamble):
 
       return (
         <div>
-          <Header pretitle="Trends" title="Weight, intake & maintenance"/>
-
-          <div style={cardStyle}>
-            <div style={{ display: 'flex', gap: 10, alignItems: 'flex-end' }}>
-              <div style={{ flex: 1 }}>
-                <div style={mutedStyle}>Today's weight</div>
-                <div style={{ display: 'flex', alignItems: 'baseline', gap: 4, marginTop: 4 }}>
-                  <input type="number" inputMode="decimal" step="0.1" value={newKg}
-                    onChange={(e) => setNewKg(e.target.value)} placeholder="0.0"
-                    style={{ background: 'transparent', border: 'none', borderBottom: `1px solid ${C.line}`, fontFamily: fonts.num, fontSize: 32, fontWeight: 500, color: C.ink, outline: 'none', width: '100%', padding: '4px 0', letterSpacing: '-0.02em' }}/>
-                  <span style={{ fontSize: 16, color: C.inkSoft }}>kg</span>
-                </div>
-                <div style={{ marginTop: 8 }}>
-                  <input type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)}
-                    style={{ background: 'transparent', border: 'none', color: C.inkMuted, fontSize: 13, padding: 0, outline: 'none' }}/>
-                </div>
-              </div>
-              <button onClick={add} disabled={!newKg} style={{ ...primaryBtn, width: 'auto', padding: '12px 20px', opacity: newKg ? 1 : 0.4, marginTop: 0 }}>Log</button>
-            </div>
+          <div style={L.split ? { display: 'flex', alignItems: 'center', gap: 18 } : undefined}>
+          <Header title="Trends"/>
+          <div style={{ ...cardStyle, flex: 1, padding: L.split ? '6px 6px 6px 16px' : '9px 9px 9px 14px', display: 'flex', gap: L.split ? 10 : 6, alignItems: 'center' }}>
+            <input type="number" inputMode="decimal" step="0.1" value={newKg} aria-label="Today's weight in kg"
+              onChange={(e) => setNewKg(e.target.value)} placeholder="Weight"
+              style={{ flex: '0 1 104px', minWidth: 40, background: 'transparent', border: 'none', fontFamily: fonts.num, fontSize: L.split ? 25 : newKg ? 22 : 17, fontWeight: 500, color: C.ink, outline: 'none', padding: '4px 0', letterSpacing: '-0.02em' }}/>
+            <span style={{ fontSize: 14, color: C.inkMuted }}>kg</span>
+            <input type="date" value={newDate} onChange={(e) => setNewDate(e.target.value)} aria-label="Weigh-in date"
+              style={{ marginLeft: 'auto', background: 'transparent', border: 'none', color: C.inkMuted, fontSize: 14, padding: 0, outline: 'none' }}/>
+            <button onClick={add} disabled={!newKg} style={{ ...primaryBtn, width: 'auto', padding: '12px 20px', opacity: newKg ? 1 : 0.4, marginTop: 0 }}>Log</button>
           </div>
+          </div>
+
+          {rec && rec.meaningful && (
+            <div style={{ ...cardStyle, background: C.accentSoft, border: `1px solid ${C.accent}`, display: L.split ? 'flex' : 'block', alignItems: 'center', gap: 16 }}>
+              <div style={{ fontSize: 14, lineHeight: 1.45, flex: 1 }}>
+                To <b>{GOAL[rec.goal].label.toLowerCase()}</b>, your data suggests <b className="num">{rec.suggested.toLocaleString()}</b> kcal a day. That is <b className="num">{rec.diff > 0 ? '+' : ''}{rec.diff}</b> against your target of {rec.currentTarget.toLocaleString()}.
+              </div>
+              <button onClick={() => onApplyRecommendation(rec.suggested)} style={{ ...primaryBtn, padding: '12px 18px', width: L.split ? 'auto' : '100%', marginTop: L.split ? 0 : 10, background: C.accent, whiteSpace: 'nowrap' }}>
+                Update target to {rec.suggested.toLocaleString()} kcal
+              </button>
+            </div>
+          )}
 
           {(chartData.length >= 2 || calorieSeries.filter(p => p.val !== null).length >= 2) && (
             <div style={{
               // Pinned while the page scrolls, so the range can be changed from
               // any of the four charts without going back to the top.
               position: 'sticky', top: 'calc(env(safe-area-inset-top, 0px) + 8px)', zIndex: 5,
-              display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 16,
+              display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 12,
               boxShadow: '0 4px 14px rgba(27,24,21,0.10)'
             }}>
               {[{ v: '1m', l: '1M' }, { v: '3m', l: '3M' }, { v: '6m', l: '6M' }, { v: '1y', l: '1Y' }, { v: 'all', l: 'All' }].map(o => (
@@ -5632,8 +5680,11 @@ Return ONLY a JSON object (no markdown, no preamble):
             </div>
           )}
 
+          <div style={L.split ? { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', gap: 12, alignItems: 'start' } : { display: 'flex', flexDirection: 'column' }}>
+          <div style={col}>
+          <div style={at(1)}>
           <div style={cardStyle}>
-            <div style={mutedStyle}>Trend</div>
+            <div style={mutedStyle}>Weight</div>
             {chartData.length >= 2 && (
               <div style={{ display: 'flex', gap: 14, marginTop: 8, marginBottom: 6, fontSize: 11, color: C.inkMuted, flexWrap: 'wrap' }}>
                 <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
@@ -5656,14 +5707,8 @@ Return ONLY a JSON object (no markdown, no preamble):
               <WeightChart data={chartData} goalWeight={profile?.goal_weight_kg} domainStart={domain.start} domainEnd={domain.end}/>
             </div>
           </div>
-
-          <IntakeCard label="Calories" unit="kcal" series={calorieSeries} target={targets?.calories}
-            domainStart={domain.start} domainEnd={domain.end}/>
-
-          <IntakeCard label="Protein" unit="g" series={proteinSeries} target={targets?.protein}
-            colour={C.green} padFloor={5} higherIsBetter
-            domainStart={domain.start} domainEnd={domain.end}/>
-
+          </div>
+          <div style={at(4)}>
           {stats && (
             <div style={cardStyle}>
               <div style={mutedStyle}>7-day rolling average</div>
@@ -5735,7 +5780,8 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             );
           })()}
-
+          </div>
+          <div style={at(5)}>
           {tdeeEst && (
             <div style={cardStyle}>
               <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', gap: 8 }}>
@@ -5782,18 +5828,6 @@ Return ONLY a JSON object (no markdown, no preamble):
             </div>
           )}
 
-          {rec && rec.meaningful && (
-            <div style={{ ...cardStyle, background: C.accentSoft, border: `1px solid ${C.accent}` }}>
-              <div style={{ fontSize: 12, color: C.accent, textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 600 }}>Recommendation</div>
-              <div style={{ marginTop: 10, fontSize: 15, lineHeight: 1.5 }}>
-                For your goal to <b>{GOAL[rec.goal].label.toLowerCase()}</b>, your data suggests aiming for <b className="num">{rec.suggested.toLocaleString()}</b> kcal/day. That's <b className="num">{rec.diff > 0 ? '+' : ''}{rec.diff}</b> kcal vs your current target ({rec.currentTarget.toLocaleString()}).
-              </div>
-              <button onClick={() => onApplyRecommendation(rec.suggested)} style={{ ...primaryBtn, marginTop: 14, background: C.accent }}>
-                Update target to {rec.suggested.toLocaleString()} kcal
-              </button>
-            </div>
-          )}
-
           {!tdeeEst && (
             <div style={cardStyle}>
               <div style={{ fontSize: 14, color: C.inkMuted, lineHeight: 1.5 }}>
@@ -5801,6 +5835,21 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             </div>
           )}
+          </div>
+          </div>
+          <div style={col}>
+          <div style={at(2)}>
+          <IntakeCard label="Calories" unit="kcal" series={calorieSeries} target={targets?.calories}
+            domainStart={domain.start} domainEnd={domain.end}/>
+
+          </div>
+          <div style={at(3)}>
+          <IntakeCard label="Protein" unit="g" series={proteinSeries} target={targets?.protein}
+            colour={C.green} padFloor={5} higherIsBetter
+            domainStart={domain.start} domainEnd={domain.end}/>
+          </div>
+          </div>
+          </div>
 
         </div>
       );
@@ -5847,116 +5896,147 @@ Return ONLY a JSON object (no markdown, no preamble):
         return m;
       }, [weights]);
 
-      return (
-        <div>
-          <Header pretitle="History" title={sub === 'weight' ? 'Weigh-ins' : 'Past days'}/>
-          <div style={{ display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 16 }}>
+      const L = useLayout();
+      const picks = usePicks(L.split ? dates[0] : null);
+      const chosen = logs[picks.last] ? picks.last : dates[0];
+      const dayTotals = (date) => (logs[date] || []).reduce((a, e) => ({
+        cal: a.cal + num(e.calories), p: a.p + num(e.protein),
+        c: a.c + num(e.carbs), f: a.f + num(e.fat)
+      }), { cal: 0, p: 0, c: 0, f: 0 });
+      const entryRows = (date) => (logs[date] || []).map(e => (
+        <div key={e.id} onClick={() => onEdit(e, date)} style={{
+          display: 'flex', alignItems: 'center', gap: 10, padding: '8px 2px', minHeight: 48, boxSizing: 'border-box',
+          borderTop: `1px solid ${C.line}`, fontSize: 14, cursor: 'pointer'
+        }}>
+          {hasPhoto(e) && <PhotoThumb item={e} size={36} radius={7}/>}
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{e.name}</div>
+            <div style={{ fontSize: 12, color: C.inkMuted }} className="num">
+              P {Math.round(e.protein)}g · C {Math.round(e.carbs)}g · F {Math.round(e.fat)}g
+            </div>
+          </div>
+          <div className="num" style={{ fontSize: 16 }}>{Math.round(e.calories)}</div>
+        </div>
+      ));
+      const empty = (text) => <div style={{ ...cardStyle, textAlign: 'center', color: C.inkMuted, padding: '32px 20px' }}>{text}</div>;
+      const listCard = { ...cardStyle, padding: 0, overflow: 'hidden' };
+
+      const header = (
+        <Header title="History">
+          <div style={{ display: 'flex', flex: 1, background: C.surface, padding: 3, borderRadius: 10, border: `1px solid ${C.line}` }}>
             {[{ v: 'macros', l: 'Macros' }, { v: 'weight', l: 'Weight' }].map(o => (
               <button key={o.v} onClick={() => setSub(o.v)} style={{
-                flex: 1, border: 'none', padding: '9px 8px', borderRadius: 7,
+                flex: 1, border: 'none', padding: '9px 4px', borderRadius: 7,
                 background: sub === o.v ? C.ink : 'transparent',
                 color: sub === o.v ? C.bg : C.inkMuted,
-                fontWeight: sub === o.v ? 500 : 400, fontSize: 13
+                fontWeight: sub === o.v ? 500 : 400, fontSize: 14
               }}>{o.l}</button>
             ))}
           </div>
-          {sub === 'weight' ? (
-            weighIns.length === 0 ? (
-              <div style={{ ...cardStyle, textAlign: 'center', color: C.inkMuted, padding: '32px 20px' }}>
-                No weigh-ins yet. Log one on the Trends tab.
-              </div>
-            ) : (
-              weightMonths.map(m => (
-              <Collapsible key={m.key} defaultOpen={m.key === thisMonth} style={{ marginBottom: 14 }}
-                title={<span className="display" style={{ fontSize: 18, fontWeight: 500 }}>{m.label}</span>}
-                right={<span className="num" style={{ fontSize: 12, color: C.inkMuted, whiteSpace: 'nowrap' }}>{m.rows.length} weigh-in{m.rows.length === 1 ? '' : 's'} · avg {m.avg.toFixed(1)} kg</span>}>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                {m.rows.map(w => (
-                  <div key={w.date} style={{ ...cardStyle, padding: 14, display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                    <div>
-                      <div className="num display" style={{ fontSize: 22, fontWeight: 500 }}>
-                        {w.kg.toFixed(1)} <span style={{ fontSize: 13, color: C.inkSoft }}>kg</span>
-                      </div>
-                      <div style={{ fontSize: 12, color: C.inkMuted }}>{formatDayShort(w.date)}</div>
-                    </div>
-                    <ConfirmDelete
-                      onConfirm={() => onDeleteWeight(w.date)}
-                      ariaLabel="Delete weigh-in"
-                      style={iconBtnStyle}
-                      armedStyle={{ background: C.red, borderColor: C.red, color: 'white', fontSize: 11, fontWeight: 600 }}
-                      armedChildren="Sure?"
-                    >
-                      <IconTrash size={14}/>
-                    </ConfirmDelete>
-                  </div>
-                ))}
-              </div>
-              </Collapsible>
-              ))
-            )
-          ) : (
-          <div>
-          {dates.length === 0 && (
-            <div style={{ ...cardStyle, textAlign: 'center', color: C.inkMuted, padding: '32px 20px' }}>
-              No history yet. Days you log food will show up here.
-            </div>
-          )}
-          {months.map(m => (
-          <Collapsible key={m.key} defaultOpen={m.key === thisMonth} style={{ marginBottom: 14 }}
-            title={<span className="display" style={{ fontSize: 18, fontWeight: 500 }}>{m.label}</span>}
-            right={<span className="num" style={{ fontSize: 12, color: C.inkMuted, whiteSpace: 'nowrap' }}>{m.dates.length} day{m.dates.length === 1 ? '' : 's'} · avg {m.avg.toLocaleString()} kcal</span>}>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {m.dates.map(date => {
-              const entries = logs[date] || [];
-              const t = entries.reduce((a, e) => ({
-                cal: a.cal + num(e.calories), p: a.p + num(e.protein),
-                c: a.c + num(e.carbs), f: a.f + num(e.fat)
-              }), { cal: 0, p: 0, c: 0, f: 0 });
-              const pct = targets ? (t.cal / targets.calories) * 100 : 0;
-              return (
-                <Collapsible key={date} style={cardStyle} align="center" headerStyle={{ padding: 0 }}
-                  title={<div>
-                      <div style={{ fontSize: 13, color: C.inkMuted }}>{formatDayShort(date)}</div>
-                      <div className="num display" style={{ fontSize: 24, fontWeight: 500 }}>
-                        {Math.round(t.cal).toLocaleString()} <span style={{ fontSize: 13, color: C.inkSoft }}>kcal</span>
-                        {weightMap[date] && (
-                          <span style={{ fontSize: 13, color: C.inkSoft, marginLeft: 10 }}> · {weightMap[date].toFixed(1)} kg</span>
-                        )}
-                      </div>
-                      <div className="num" style={{ fontSize: 12, color: C.inkMuted, marginTop: 2 }}>
-                        P {Math.round(t.p)}g · C {Math.round(t.c)}g · F {Math.round(t.f)}g
-                      </div>
-                    </div>}
-                  right={<div style={{ width: 80, flexShrink: 0 }}>
-                      <ProgressBar value={pct} colour={pct > 110 ? C.red : C.accent}/>
-                      <div className="num" style={{ fontSize: 11, color: C.inkSoft, marginTop: 4, textAlign: 'right' }}>{Math.round(pct)}%</div>
-                    </div>}>
-                  <div style={{ marginTop: 14, borderTop: `1px solid ${C.line}`, paddingTop: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {entries.map(e => (
-                      <div key={e.id} onClick={() => onEdit(e, date)} style={{
-                        display: 'flex', alignItems: 'center', gap: 10,
-                        padding: '8px 6px', fontSize: 14, borderRadius: 8,
-                        cursor: 'pointer'
-                      }}>
-                        <PhotoThumb item={e} size={36} radius={7}/>
-                        <div style={{ flex: 1, minWidth: 0 }}>
-                          <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{e.name}</div>
-                          <div style={{ fontSize: 11, color: C.inkSoft }} className="num">
-                            P {Math.round(e.protein)}g · C {Math.round(e.carbs)}g · F {Math.round(e.fat)}g
-                          </div>
+        </Header>
+      );
+      const twoCol = { display: 'grid', gridTemplateColumns: 'minmax(0, 1fr) minmax(0, 1fr)', columnGap: 16, alignItems: 'start' };
+
+      if (sub === 'weight') return (
+        <div>
+          <div style={{ maxWidth: L.split ? L.left : undefined }}>{header}</div>
+          {weighIns.length === 0 ? empty('No weigh-ins yet. Log one on the Trends tab.') : (
+            <div style={L.split ? twoCol : undefined}>
+              {weightMonths.map((m, mi) => (
+                <Collapsible key={m.key} defaultOpen={m.key === thisMonth || (L.split && mi < 2)}
+                  title={<span className="display" style={{ fontSize: 17, fontWeight: 500 }}>{m.label}</span>}
+                  right={<span className="num" style={{ fontSize: 13, color: C.inkMuted, whiteSpace: 'nowrap' }}>avg {m.avg.toFixed(1)} kg</span>}>
+                  <div style={listCard}>
+                    {m.rows.map((w, i) => (
+                      <div key={w.date} style={{ padding: '6px 10px 6px 14px', display: 'flex', alignItems: 'center', gap: 12, borderTop: i ? `1px solid ${C.line}` : 'none' }}>
+                        <div style={{ flex: 1, fontSize: 14, color: C.inkMuted }}>{formatDayShort(w.date)}</div>
+                        <div className="num display" style={{ fontSize: 19, fontWeight: 500 }}>
+                          {w.kg.toFixed(1)} <span style={{ fontSize: 13, color: C.inkSoft }}>kg</span>
                         </div>
-                        <div className="num" style={{ color: C.inkMuted, fontSize: 14 }}>{Math.round(e.calories)}</div>
+                        <ConfirmDelete
+                          onConfirm={() => onDeleteWeight(w.date)}
+                          ariaLabel="Delete weigh-in"
+                          style={iconBtnStyle}
+                          armedStyle={{ background: C.red, borderColor: C.red, color: 'white', fontSize: 11, fontWeight: 600 }}
+                          armedChildren="Sure?"
+                        >
+                          <IconTrash size={14}/>
+                        </ConfirmDelete>
                       </div>
                     ))}
                   </div>
                 </Collapsible>
-              );
-            })}
-          </div>
-          </Collapsible>
-          ))}
-          </div>
+              ))}
+            </div>
           )}
+        </div>
+      );
+
+      return (
+        <div style={L.split ? { display: 'grid', gridTemplateColumns: `${L.left}px minmax(0, 1fr)`, gap: 16, alignItems: 'start' } : undefined}>
+          <div style={{ minWidth: 0 }}>
+            {header}
+            {dates.length === 0 && empty('No history yet. Days you log food will show up here.')}
+            {months.map(m => (
+              <Collapsible key={m.key} defaultOpen={m.key === thisMonth}
+                title={<span className="display" style={{ fontSize: 17, fontWeight: 500, whiteSpace: 'nowrap' }}>{m.label}</span>}
+                right={<span className="num" style={{ fontSize: 13, color: C.inkMuted, whiteSpace: 'nowrap' }}>avg {m.avg.toLocaleString()}{L.split ? '' : ' kcal'}</span>}>
+                <div style={listCard}>
+                  {m.dates.map((date, i) => {
+                    const t = dayTotals(date);
+                    const pct = targets ? Math.round((t.cal / targets.calories) * 100) : 0;
+                    const on = L.split ? date === chosen : picks.isOpen(date);
+                    return (
+                      <div key={date} style={{ borderTop: i ? `1px solid ${C.line}` : 'none' }}>
+                        <button onClick={() => L.split ? picks.show(date) : picks.toggle(date)} aria-expanded={on} style={{
+                          width: '100%', border: 'none', textAlign: 'left', color: C.ink, padding: '9px 14px', minHeight: 56,
+                          display: 'flex', alignItems: 'center', gap: 10, background: L.split && on ? C.accentSoft : 'transparent'
+                        }}>
+                          <div style={{ flex: 1, minWidth: 0 }}>
+                            <div style={{ fontSize: 14, fontWeight: 500 }}>{formatDayShort(date)}</div>
+                            <div className="num" style={{ fontSize: 12, color: C.inkMuted, marginTop: 2, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              P {Math.round(t.p)} · C {Math.round(t.c)} · F {Math.round(t.f)}{!L.split && weightMap[date] ? ` · ${weightMap[date].toFixed(1)} kg` : ''}
+                            </div>
+                          </div>
+                          <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                            <div className="num display" style={{ fontSize: 19, fontWeight: 500, lineHeight: 1.15 }}>{Math.round(t.cal).toLocaleString()}</div>
+                            <div className="num" style={{ fontSize: 12, color: pct > 110 ? C.red : C.inkMuted }}>{pct}%</div>
+                          </div>
+                          {!L.split && <span className="chev" aria-hidden="true" style={{ transform: on ? 'rotate(90deg)' : 'none' }}>›</span>}
+                        </button>
+                        {!L.split && on && <div style={{ padding: '0 14px 6px' }}>{entryRows(date)}</div>}
+                      </div>
+                    );
+                  })}
+                </div>
+              </Collapsible>
+            ))}
+          </div>
+          {L.split && chosen && (() => {
+            const t = dayTotals(chosen);
+            return (
+              <div style={{ ...cardStyle, marginBottom: 0, position: 'sticky', top: 'calc(env(safe-area-inset-top, 0px) + 14px)', maxHeight: `calc(100vh - ${L.rail ? 28 : 100}px - env(safe-area-inset-top, 0px))`, boxSizing: 'border-box', overflowY: 'auto' }}>
+                <div style={{ display: 'flex', alignItems: 'flex-end', justifyContent: 'space-between', gap: 10 }}>
+                  <div style={{ minWidth: 0 }}>
+                    <h2 className="display" style={{ margin: 0, fontSize: 21, fontWeight: 500, lineHeight: 1.15 }}>{formatDay(chosen)}</h2>
+                    {weightMap[chosen] && <div className="num" style={{ fontSize: 13, color: C.inkMuted, marginTop: 2 }}>{weightMap[chosen].toFixed(1)} kg</div>}
+                  </div>
+                  <div style={{ textAlign: 'right', flexShrink: 0 }}>
+                    <div className="num display" style={{ fontSize: 28, fontWeight: 500, lineHeight: 1 }}>{Math.round(t.cal).toLocaleString()}</div>
+                    <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 2 }}>{targets ? <span>of {targets.calories.toLocaleString()} kcal</span> : 'kcal'}</div>
+                  </div>
+                </div>
+                {targets && (
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, minmax(0, 1fr))', gap: 14, margin: '14px 0' }}>
+                    <MacroRow label="Protein" value={t.p} target={targets.protein} colour="#4F6B3F" stacked/>
+                    <MacroRow label="Carbs" value={t.c} target={targets.carbs} colour="#B58438" stacked/>
+                    <MacroRow label="Fat" value={t.f} target={targets.fat} colour="#8E5A8A" stacked/>
+                  </div>
+                )}
+                {entryRows(chosen)}
+              </div>
+            );
+          })()}
         </div>
       );
     }
@@ -5982,7 +6062,7 @@ Return ONLY a JSON object (no markdown, no preamble):
 
       if (log.length === 0) {
         return (
-          <div style={cardStyle}>
+          <div style={bareCard}>
             <div style={{ fontSize: 13, color: C.inkMuted, lineHeight: 1.5 }}>
               No errors logged. If something fails (a photo won't read, the AI won't respond), the details show up here so you can see exactly what happened.
             </div>
@@ -5996,7 +6076,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       };
 
       return (
-        <div style={cardStyle}>
+        <div style={bareCard}>
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
             <div style={{ fontSize: 14, fontWeight: 500, color: C.ink }}>Recent errors ({log.length})</div>
             <button onClick={() => setOpen(o => !o)} style={{ ...secondaryBtn, marginTop: 0, width: 'auto', padding: '6px 12px', fontSize: 12 }}>
@@ -6043,7 +6123,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [all, setAll] = useState(false);
       const shown = all ? list : list.slice(0, 5);
       return (
-        <div style={cardStyle}>
+        <div style={bareCard}>
           <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 12, lineHeight: 1.5 }}>
             When you correct an estimate, Macro remembers it and uses it the next time it sees the same food. It also uses the figures from labels you have scanned.
           </div>
@@ -6095,7 +6175,7 @@ Return ONLY a JSON object (no markdown, no preamble):
         cap = JSON.parse(localStorage.getItem('macro_last_capture') || 'null');
       } catch (_) {}
       return (
-        <div style={{ ...cardStyle, fontSize: 12, color: C.inkMuted, lineHeight: 1.6 }}>
+        <div style={{ ...bareCard, fontSize: 12, color: C.inkMuted, lineHeight: 1.6 }}>
           <div>Logs and settings: <b style={{ color: C.ink }}>{(chars / 1e6).toFixed(1)} MB</b> of about 5 MB</div>
           {photos && (photos.off
             ? <div>Photo storage is not available, so photos stay with the logs.</div>
@@ -6219,52 +6299,14 @@ Return ONLY a JSON object (no markdown, no preamble):
         }
       };
 
-      return (
-        <div>
-          <Header pretitle="Settings" title="Profile & data"/>
-
-          <SectionHeader>Anthropic API key</SectionHeader>
-          <div style={cardStyle}>
-            <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 12, lineHeight: 1.5 }}>
-              Used for food photo and label vision calls. Get a key at <b style={{color: C.ink}}>console.anthropic.com</b>. Stored only on this device.
-            </div>
-            {apiKey && !keyVisible && (
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
-                <span className="num" style={{ flex: 1, fontSize: 14, color: C.inkMuted, fontFamily: 'monospace' }}>{maskedKey}</span>
-                <button onClick={() => setKeyVisible(true)} style={{ ...iconBtnStyle, width: 'auto', padding: '6px 12px', fontSize: 12 }}>Replace</button>
-              </div>
-            )}
-            {(!apiKey || keyVisible) && (
-              <div>
-                <input type="password" value={keyInput} onChange={(e) => setKeyInput(e.target.value)}
-                  placeholder="sk-ant-..."
-                  style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, fontSize: 14, marginBottom: 10, background: C.surface, fontFamily: 'monospace', boxSizing: 'border-box' }}/>
-                <div style={{ display: 'flex', gap: 8 }}>
-                  <button onClick={() => { onApiKey(keyInput); setKeyInput(''); setKeyVisible(false); }} disabled={!keyInput}
-                    style={{ ...primaryBtn, marginTop: 0, opacity: keyInput ? 1 : 0.4 }}>Save key</button>
-                  {apiKey && (
-                    <button onClick={() => { setKeyVisible(false); setKeyInput(''); }} style={{ ...secondaryBtn, marginTop: 0 }}>Cancel</button>
-                  )}
-                </div>
-              </div>
-            )}
-          </div>
-
-          <SectionHeader>AI model</SectionHeader>
-          <div style={cardStyle}>
-            <Pills value={aiModel} onChange={pickModel} options={AI_MODELS.map(m => ({ v: m.id, l: m.label }))}/>
-            <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 10, lineHeight: 1.45 }}>
-              {(AI_MODELS.find(m => m.id === aiModel) || AI_MODELS[0]).note} Used for photos, labels, descriptions and corrections. Saved on this phone only.
-            </div>
-            <div style={{ fontSize: 11, color: C.inkSoft, textTransform: 'uppercase', letterSpacing: '0.06em', margin: '16px 0 8px' }}>Reasoning effort</div>
-            <Pills value={aiEffort} onChange={pickEffort} options={AI_EFFORTS.map(x => ({ v: x.id, l: x.label }))}/>
-            <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 10, lineHeight: 1.45 }}>
-              {(AI_EFFORTS.find(x => x.id === aiEffort) || AI_EFFORTS[1]).note}
-            </div>
-          </div>
-
-          <SectionHeader>Profile</SectionHeader>
-          <div style={cardStyle}>
+      const L = useLayout();
+      const picks = usePicks(L.split ? 'profile' : (apiKey ? null : 'key'));
+      const learnt = foodMemory.list().length;
+      // One row per section with its current value, so all of Settings fits on a
+      // small screen. A section opens under its row, or beside the list when wide.
+      const sections = [
+        { id: 'profile', title: 'Profile', sum: `${GOAL[profile.goal]?.label || ''}, ${profile.weight_kg} kg`, body: (<>
+          <div style={bareCard}>
             <Field label="Your name">
               <TextInput value={p.name || ''} onChange={(v) => setP({...p, name: v})} placeholder="e.g. Julian"/>
             </Field>
@@ -6275,10 +6317,10 @@ Return ONLY a JSON object (no markdown, no preamble):
               <Field label="Age"><NumberInput value={p.age_years} onChange={(v) => setP({...p, age_years: v})} suffix="yr" small/></Field>
               <Field label="Height"><NumberInput value={p.height_cm} onChange={(v) => setP({...p, height_cm: v})} suffix="cm" small/></Field>
             </div>
-            <Field label="Weight"><NumberInput value={p.weight_kg} onChange={(v) => setP({...p, weight_kg: v})} suffix="kg" step="0.1"/></Field>
-            <Field label="Goal weight (optional)">
-              <NumberInput value={p.goal_weight_kg || ''} onChange={(v) => setP({...p, goal_weight_kg: v === '' ? null : v})} suffix="kg" step="0.1"/>
-            </Field>
+            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
+              <Field label="Weight"><NumberInput value={p.weight_kg} onChange={(v) => setP({...p, weight_kg: v})} suffix="kg" step="0.1" small/></Field>
+              <Field label="Goal weight"><NumberInput value={p.goal_weight_kg || ''} onChange={(v) => setP({...p, goal_weight_kg: v === '' ? null : v})} suffix="kg" step="0.1" small/></Field>
+            </div>
             <Field label="Activity">
               <Select value={p.activity} onChange={(v) => setP({...p, activity: v})}
                 options={Object.entries(ACTIVITY).map(([k,v]) => ({v:k, l:v.label}))}/>
@@ -6296,9 +6338,9 @@ Return ONLY a JSON object (no markdown, no preamble):
               if (mode === 'calculated' && !(targets?.mode === 'adjusted' && sameSums)) onTargets({ ...calc, mode: 'calculated' });
             }} style={primaryBtn}>Save profile</button>
           </div>
-
-          <SectionHeader>Daily targets</SectionHeader>
-          <div style={cardStyle}>
+        </>) },
+        { id: 'targets', title: 'Daily targets', sum: targets ? `${targets.calories.toLocaleString()} kcal, ${targets.protein} g protein` : 'Not set', body: (<>
+          <div style={bareCard}>
             <div style={{ display: 'flex', background: C.bg, padding: 4, borderRadius: 10, marginBottom: 18 }}>
               {[{v:'calculated',l:'Calculator'},{v:'manual',l:'Manual'}].map(o => (
                 <button key={o.v} onClick={() => setMode(o.v)} style={{
@@ -6331,17 +6373,55 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             )}
           </div>
-
-          <SectionHeader>What Macro has learned</SectionHeader>
+        </>) },
+        { id: 'key', title: 'Anthropic API key', sum: apiKey ? 'Saved on this phone' : 'Not set. Photos need it', attn: !apiKey, body: (<>
+          <div style={bareCard}>
+            <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 12, lineHeight: 1.5 }}>
+              Used for food photo and label vision calls. Get a key at <b style={{color: C.ink}}>console.anthropic.com</b>. Stored only on this device.
+            </div>
+            {apiKey && !keyVisible && (
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 12 }}>
+                <span className="num" style={{ flex: 1, fontSize: 14, color: C.inkMuted, fontFamily: 'monospace' }}>{maskedKey}</span>
+                <button onClick={() => setKeyVisible(true)} style={{ ...iconBtnStyle, width: 'auto', padding: '6px 12px', fontSize: 12 }}>Replace</button>
+              </div>
+            )}
+            {(!apiKey || keyVisible) && (
+              <div>
+                <input type="password" value={keyInput} onChange={(e) => setKeyInput(e.target.value)}
+                  placeholder="sk-ant-..."
+                  style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, fontSize: 14, marginBottom: 10, background: C.surface, fontFamily: 'monospace', boxSizing: 'border-box' }}/>
+                <div style={{ display: 'flex', gap: 8 }}>
+                  <button onClick={() => { onApiKey(keyInput); setKeyInput(''); setKeyVisible(false); }} disabled={!keyInput}
+                    style={{ ...primaryBtn, marginTop: 0, opacity: keyInput ? 1 : 0.4 }}>Save key</button>
+                  {apiKey && (
+                    <button onClick={() => { setKeyVisible(false); setKeyInput(''); }} style={{ ...secondaryBtn, marginTop: 0 }}>Cancel</button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        </>) },
+        { id: 'ai', title: 'AI model', sum: `${(AI_MODELS.find(m => m.id === aiModel) || AI_MODELS[0]).label}, ${(AI_EFFORTS.find(x => x.id === aiEffort) || AI_EFFORTS[1]).label.toLowerCase()} effort`, body: (<>
+          <div style={bareCard}>
+            <Pills value={aiModel} onChange={pickModel} options={AI_MODELS.map(m => ({ v: m.id, l: m.label }))}/>
+            <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 10, lineHeight: 1.45 }}>
+              {(AI_MODELS.find(m => m.id === aiModel) || AI_MODELS[0]).note} Used for photos, labels, descriptions and corrections. Saved on this phone only.
+            </div>
+            <div style={{ fontSize: 11, color: C.inkSoft, textTransform: 'uppercase', letterSpacing: '0.06em', margin: '16px 0 8px' }}>Reasoning effort</div>
+            <Pills value={aiEffort} onChange={pickEffort} options={AI_EFFORTS.map(x => ({ v: x.id, l: x.label }))}/>
+            <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 10, lineHeight: 1.45 }}>
+              {(AI_EFFORTS.find(x => x.id === aiEffort) || AI_EFFORTS[1]).note}
+            </div>
+          </div>
+        </>) },
+        { id: 'learned', title: 'What Macro has learned', sum: learnt ? `${learnt} correction${learnt === 1 ? '' : 's'}` : 'Nothing yet', body: (<>
           <FoodMemoryCard/>
-
-          <SectionHeader>Backup & data</SectionHeader>
-          <div style={cardStyle}>
+        </>) },
+        { id: 'backup', title: 'Backup & data', sum: 'Export or import JSON', body: (<>
+          <div style={bareCard}>
             <InfoNote summary="Why export" style={{ marginTop: 0, marginBottom: 14 }}>
               Your data lives in this browser's storage at this address. Export now and then so a device wipe or a cleared browser doesn't lose your tracker, and export before moving to a new phone or a new address, because storage does not follow you.
             </InfoNote>
-            <input ref={importRef} type="file" accept="application/json"
-              onChange={(e) => importData(e.target.files?.[0])} style={{ display: 'none' }}/>
             <div style={{ display: 'flex', gap: 8 }}>
               <button onClick={exportData} style={{ ...secondaryBtn, marginTop: 0, flex: 1, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
                 <IconDownload size={15}/> Export JSON
@@ -6351,9 +6431,9 @@ Return ONLY a JSON object (no markdown, no preamble):
               </button>
             </div>
           </div>
-
-          <SectionHeader>Google Drive sync</SectionHeader>
-          <div style={cardStyle}>
+        </>) },
+        { id: 'drive', title: 'Google Drive sync', sum: !driveOn ? 'Not linked' : auto.error ? 'Last sync failed' : needsChoice ? 'Choose Restore or Sync' : 'Auto-sync on', attn: driveOn && (auto.error || needsChoice), body: (<>
+          <div style={bareCard}>
             <InfoNote summary="What sync does" style={{ marginTop: 0, marginBottom: 12 }}>
               Keeps a copy of your tracker in <b style={{ color: C.inkMuted }}>{DRIVE_FOLDER}</b> in your Drive, updated automatically a few seconds after each change, so a new phone can be set up from it. It goes through the App Data relay, a small script in your own Google account, so there is no Google sign-in on the phone and nothing expires. The same link works in Receipts, and unlinking here unlinks both. Your API key is never included.
             </InfoNote>
@@ -6420,9 +6500,9 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             )}
           </div>
-
-          <SectionHeader>Diagnostics</SectionHeader>
-          <div style={{ ...cardStyle, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        </>) },
+        { id: 'diag', title: 'Diagnostics', sum: `Build ${BUILD_VERSION.slice(0, 11)}`, body: (<>
+          <div style={{ ...bareCard, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
             <div>
               <div style={{ fontSize: 11, color: C.inkSoft, textTransform: 'uppercase', letterSpacing: '0.06em' }}>Running build</div>
               <div className="num" style={{ fontSize: 14, color: C.ink, marginTop: 2, fontFamily: 'monospace' }}>{BUILD_VERSION}</div>
@@ -6433,8 +6513,9 @@ Return ONLY a JSON object (no markdown, no preamble):
           </div>
           <StorageCard/>
           <ErrorLogCard/>
-
-          <div style={cardStyle}>
+        </>) },
+        { id: 'reset', title: 'Reset all data', sum: 'Deletes everything on this phone', body: (<>
+          <div style={bareCard}>
             {!confirmReset ? (
               <button onClick={() => setConfirmReset(true)} style={{ ...secondaryBtn, color: C.red, borderColor: C.red, marginTop: 0 }}>
                 Reset all data
@@ -6449,6 +6530,43 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             )}
           </div>
+        </>) },
+      ];
+      const chosen = sections.find(x => x.id === picks.last) || sections[0];
+      return (
+        <div style={L.split ? { display: 'grid', gridTemplateColumns: `${L.left}px minmax(0, 1fr)`, gap: 16, alignItems: 'start' } : undefined}>
+          <div style={L.split ? { position: 'sticky', top: 'calc(env(safe-area-inset-top, 0px) + 14px)' } : undefined}>
+            <Header title="Settings"/>
+            {/* Outside the section, so a fold while the file picker is open does not lose the choice. */}
+            <input ref={importRef} type="file" accept="application/json"
+              onChange={(e) => importData(e.target.files?.[0])} style={{ display: 'none' }}/>
+            <div style={{ ...cardStyle, padding: 0, overflow: 'hidden' }}>
+              {sections.map((x, i) => {
+                const on = L.split ? x.id === chosen.id : picks.isOpen(x.id);
+                return (
+                  <div key={x.id} style={{ borderTop: i ? `1px solid ${C.line}` : 'none' }}>
+                    <button onClick={() => L.split ? picks.show(x.id) : picks.toggle(x.id)} aria-expanded={on} style={{
+                      width: '100%', border: 'none', textAlign: 'left', padding: '7px 14px', minHeight: 50, color: x.id === 'reset' ? C.red : C.ink,
+                      display: 'flex', alignItems: 'center', gap: 10, background: L.split && on ? C.accentSoft : 'transparent'
+                    }}>
+                      <span style={{ flex: 1, minWidth: 0 }}>
+                        <span style={{ display: 'block', fontSize: 15, fontWeight: 500, lineHeight: 1.25 }}>{x.title}</span>
+                        <span style={{ display: 'block', fontSize: 12, marginTop: 1, color: x.attn ? C.accent : C.inkMuted, fontWeight: x.attn ? 600 : 400, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>{x.sum}</span>
+                      </span>
+                      <span className="chev" aria-hidden="true" style={{ transform: !L.split && on ? 'rotate(90deg)' : 'none' }}>›</span>
+                    </button>
+                    {!L.split && on && <div style={{ padding: '6px 14px 4px' }}>{x.body}</div>}
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+          {L.split && (
+            <div style={cardStyle}>
+              <h2 className="display" style={{ margin: '0 0 14px', fontSize: 21, fontWeight: 500 }}>{chosen.title}</h2>
+              <div key={chosen.id}>{chosen.body}</div>
+            </div>
+          )}
         </div>
       );
     }
@@ -6569,58 +6687,64 @@ Return ONLY a JSON object (no markdown, no preamble):
     }
 
     // ====================== TAB BAR ======================
+    // Along the bottom on a narrow screen. On a wide one it is a rail down the
+    // left side, because an unfolded phone is wide but short.
     function TabBar({ view, setView, onAdd }) {
+      const L = useLayout();
       const tabs = [
         { v: 'today', l: 'Today', Icon: IconHome },
         { v: 'weight', l: 'Trends', Icon: IconTrendUp },
         { v: 'history', l: 'History', Icon: IconCalendar },
         { v: 'settings', l: 'Settings', Icon: IconSettings },
       ];
+      const tab = ({ v, l, Icon }) => (
+        <TabButton key={v} active={view === v} label={l} Icon={Icon} onClick={() => setView(v)}/>
+      );
       return (
-        <div style={{
-          position: 'fixed', bottom: 0, left: 0, right: 0,
-          background: C.surface, borderTop: `1px solid ${C.line}`,
-          paddingBottom: 'env(safe-area-inset-bottom, 8px)'
+        <nav style={{
+          position: 'fixed', bottom: 0, left: 0, background: C.surface, zIndex: 10,
+          ...(L.rail ? {
+            top: 0, width: `calc(${RAIL}px + env(safe-area-inset-left, 0px))`, borderRight: `1px solid ${C.line}`, boxSizing: 'border-box',
+            paddingLeft: 'env(safe-area-inset-left, 0px)', paddingTop: 'env(safe-area-inset-top, 0px)', paddingBottom: 'env(safe-area-inset-bottom, 0px)'
+          } : { right: 0, borderTop: `1px solid ${C.line}`, paddingBottom: 'env(safe-area-inset-bottom, 0px)' })
         }}>
-          <div style={{ maxWidth: 600, margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-around', padding: '10px 8px', position: 'relative' }}>
-            {tabs.slice(0, 2).map(({v, l, Icon}) => (
-              <TabButton key={v} active={view === v} label={l} Icon={Icon} onClick={() => setView(v)}/>
-            ))}
-            <button onClick={onAdd} style={{
-              width: 56, height: 56, borderRadius: 28, background: C.accent,
-              border: 'none', color: C.surface,
+          <div style={L.rail
+            ? { height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10 }
+            : { maxWidth: 600, margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-around', padding: '5px 6px' }}>
+            {tabs.slice(0, 2).map(tab)}
+            <button onClick={onAdd} aria-label="Add food" style={{
+              width: 56, height: 56, borderRadius: 28, background: C.accent, flexShrink: 0,
+              border: 'none', color: C.surface, order: L.rail ? -1 : 0,
               display: 'flex', alignItems: 'center', justifyContent: 'center',
-              boxShadow: '0 6px 20px rgba(200,90,48,0.35)', marginTop: -28
+              boxShadow: '0 6px 18px rgba(200,90,48,0.35)', margin: L.rail ? '0 0 10px' : '-22px 0 0'
             }}>
               <IconPlus size={26} sw={2.2}/>
             </button>
-            {tabs.slice(2).map(({v, l, Icon}) => (
-              <TabButton key={v} active={view === v} label={l} Icon={Icon} onClick={() => setView(v)}/>
-            ))}
+            {tabs.slice(2).map(tab)}
           </div>
-        </div>
+        </nav>
       );
     }
 
     function TabButton({ active, label, Icon, onClick }) {
       return (
-        <button onClick={onClick} style={{
+        <button onClick={onClick} aria-current={active ? 'page' : undefined} style={{
           background: 'transparent', border: 'none',
-          display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 4,
-          color: active ? C.ink : C.inkSoft, padding: '4px 8px', minWidth: 60
+          display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 2,
+          color: active ? C.ink : C.inkMuted, padding: '4px 6px', minWidth: 64, minHeight: 48
         }}>
-          <Icon size={20} sw={active ? 2.2 : 1.6}/>
-          <span style={{ fontSize: 10.5, letterSpacing: '0.04em', textTransform: 'uppercase', fontWeight: active ? 600 : 400 }}>{label}</span>
+          <Icon size={20} sw={active ? 2.3 : 1.6}/>
+          <span style={{ fontSize: 12, fontWeight: active ? 600 : 400 }}>{label}</span>
         </button>
       );
     }
 
     // ====================== PRIMITIVES ======================
-    function Header({ pretitle, title }) {
+    function Header({ title, children }) {
       return (
-        <div style={{ marginBottom: 18 }}>
-          <div style={{ fontSize: 12, color: C.accent, letterSpacing: '0.1em', textTransform: 'uppercase', fontWeight: 600, marginBottom: 4 }}>{pretitle}</div>
-          <h1 className="display" style={{ margin: 0, fontSize: 30, fontWeight: 500, letterSpacing: '-0.025em', lineHeight: 1.1 }}>{title}</h1>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 14, minHeight: 38, marginBottom: 12 }}>
+          <h1 className="display" style={{ margin: 0, fontSize: 26, fontWeight: 500, letterSpacing: '-0.025em', lineHeight: 1.1 }}>{title}</h1>
+          {children}
         </div>
       );
     }
@@ -6727,7 +6851,7 @@ Return ONLY a JSON object (no markdown, no preamble):
 
     function SectionHeader({ children }) {
       return (
-        <div style={{ fontSize: 12, color: C.inkMuted, textTransform: 'uppercase', letterSpacing: '0.1em', fontWeight: 600, margin: '24px 4px 10px' }}>
+        <div style={{ fontSize: 14, color: C.inkMuted, fontWeight: 600, margin: '10px 2px 8px' }}>
           {children}
         </div>
       );
@@ -6735,8 +6859,8 @@ Return ONLY a JSON object (no markdown, no preamble):
 
     function Field({ label, children }) {
       return (
-        <div style={{ marginBottom: 16 }}>
-          <div style={{ fontSize: 12, color: C.inkMuted, textTransform: 'uppercase', letterSpacing: '0.06em', fontWeight: 500, marginBottom: 6 }}>{label}</div>
+        <div style={{ marginBottom: 14 }}>
+          <div style={{ fontSize: 13, color: C.inkMuted, fontWeight: 500, marginBottom: 6 }}>{label}</div>
           {children}
         </div>
       );
@@ -6795,13 +6919,14 @@ Return ONLY a JSON object (no markdown, no preamble):
     }
 
     // ====================== STYLES ======================
-    const cardStyle = { background: C.surface, border: `1px solid ${C.line}`, borderRadius: 14, padding: 20, marginBottom: 12 };
-    const mutedStyle = { fontSize: 12, color: C.inkMuted, textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 500 };
+    const cardStyle = { background: C.surface, border: `1px solid ${C.line}`, borderRadius: 14, padding: 16, marginBottom: 12 };
+    const bareCard = { marginBottom: 14 }; // a block inside a Settings section, which is already a card
+    const mutedStyle = { fontSize: 13, color: C.inkMuted, fontWeight: 500 };
     const primaryBtn = { width: '100%', padding: '14px 18px', border: 'none', borderRadius: 10, background: C.ink, color: C.bg, fontSize: 15, fontWeight: 500, fontFamily: fonts.body, marginTop: 4 };
     const secondaryBtn = { width: '100%', padding: '12px 18px', borderRadius: 10, background: 'transparent', color: C.ink, fontSize: 14, fontWeight: 500, border: `1px solid ${C.line}`, fontFamily: fonts.body, marginTop: 4 };
     const iconBtnStyle = { width: 34, height: 34, borderRadius: 17, background: C.bg, border: `1px solid ${C.line}`, color: C.inkMuted, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0 };
-    const cameraBtn = { width: '100%', padding: '20px 20px', borderRadius: 14, background: C.accent, color: C.surface, border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, fontSize: 17, fontWeight: 500, fontFamily: fonts.body, boxShadow: '0 4px 14px rgba(200,90,48,0.3)' };
-    const libraryBtn = { width: '100%', padding: '12px 18px', borderRadius: 10, marginTop: 10, background: 'transparent', color: C.inkMuted, border: `1px solid ${C.line}`, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 13, fontWeight: 500, fontFamily: fonts.body };
+    const cameraBtn = { flex: 1.5, minWidth: 0, minHeight: 64, padding: '10px 12px', whiteSpace: 'nowrap', borderRadius: 14, background: C.accent, color: C.surface, border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, fontSize: 17, fontWeight: 500, fontFamily: fonts.body, boxShadow: '0 4px 14px rgba(200,90,48,0.3)' };
+    const libraryBtn = { flex: 1, minWidth: 0, padding: '10px 8px', borderRadius: 14, whiteSpace: 'nowrap', background: C.surface, color: C.ink, border: `1px solid ${C.line}`, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 14, fontWeight: 500, fontFamily: fonts.body };
     const loadingBox = { display: 'flex', alignItems: 'center', gap: 10, padding: 16, borderRadius: 10, background: C.surface, color: C.inkMuted, fontSize: 14, border: `1px solid ${C.line}` };
     const errBox = { display: 'flex', alignItems: 'center', gap: 10, padding: 14, borderRadius: 10, background: '#FDECE6', color: C.red, fontSize: 14, border: `1px solid #F5C7B7` };
 
