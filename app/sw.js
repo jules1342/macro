@@ -10,7 +10,7 @@
 //   - Static assets (icons, manifest): cache-first.
 //   - Google Fonts: cached, so they load at once and work offline.
 //   - Anthropic API and the Drive relay: never intercepted.
-const CACHE = 'macro-v6';
+const CACHE = 'macro-v7';
 const PAGE = './index.html';
 const SHELL = ['./', PAGE, './manifest.webmanifest', './icon-192.png?v=3', './icon-512.png?v=3'];
 // Every build carries this tag in its <head>. A response without it is not
