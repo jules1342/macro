@@ -1125,8 +1125,7 @@ The user reads this to spot a wrong assumption and correct it, so make every ass
 Keep it to what drives the four numbers the app tracks: calories, protein, carbs and fat. Do not comment on fibre, sugars, sodium, vitamins or other nutrients, or on how nutrients are defined or counted.
 Write it as the working that produced the numbers, in the order you did it, so it reads as "this is how I got there". It must never read as checking, confirming or validating a result. Do not use words such as check, confirm, verify, validate, consistent with, close to or matches, and do not add a verification line, a "Check:" sum or any macro-to-kcal arithmetic.`;
 
-    const analyseFoodImage = (file, key, extraContext, quiet) => callVision(file,
-`Analyse this food photograph. Identify the food(s) and estimate the total portion size visible.
+    const foodPrompt = (extraContext) => `Analyse this food photograph. Identify the food(s) and estimate the total portion size visible.
 
 ${AU_CONTEXT}
 
@@ -1197,8 +1196,8 @@ Return ONLY a JSON object (no markdown fences, no preamble) with this shape:
   "notes": "the reasoning behind the numbers and any caveats (see WRITING notes)",
   "questions": ["question 1", "question 2"],
   "learned_used": "the past correction or product you used, or an empty string"
-}`,
-      key, undefined, quiet);
+}`;
+    const analyseFoodImage = (file, key, extraContext, quiet) => callVision(file, foodPrompt(extraContext), key, undefined, quiet);
 
     // Convert a raw extracted energy block to kcal, in code (the model only
     // transcribes numbers; it must not do the kJ->kcal maths, which it gets
@@ -1255,9 +1254,7 @@ Return ONLY a JSON object (no markdown fences, no preamble) with this shape:
       };
     };
 
-    const analyseLabelImage = async (file, key) => {
-      const raw = await callVision(file,
-`Transcribe the nutrition panel and product name from this Australian food package.
+    const LABEL_PROMPT = `Transcribe the nutrition panel and product name from this Australian food package.
 
 CRITICAL: copy the numbers EXACTLY as printed. Do NOT convert, calculate, or adjust anything. The app does all maths. Your only job is faithful transcription.
 
@@ -1281,13 +1278,45 @@ Return ONLY this JSON (no markdown, no preamble):
   "servings_per_pack": <"servings per package" as printed, as a number, or null>,
   "per_serving": { "energy_kj": <number|null>, "energy_kcal": <number|null>, "protein_g": <number|null>, "carbs_g": <number|null>, "fat_g": <number|null> },
   "per_100g":   { "energy_kj": <number|null>, "energy_kcal": <number|null>, "protein_g": <number|null>, "carbs_g": <number|null>, "fat_g": <number|null> }
-}`,
-        // Always low effort, whatever Settings says (Julian, 2026-12-08). A label
-        // read copies printed numbers and the code does all the maths, so the
-        // extra thinking only added wait. Meal photos and descriptions keep the
-        // effort chosen in Settings.
-        key, 'low');
-      return normaliseLabel(raw);
+}`;
+
+    const analyseLabelImage = async (file, key) => {
+      // Always low effort, whatever Settings says (Julian, 2026-12-08). A label
+      // read copies printed numbers and the code does all the maths, so the
+      // extra thinking only added wait. Meal photos and descriptions keep the
+      // effort chosen in Settings.
+      return normaliseLabel(await callVision(file, LABEL_PROMPT, key, 'low'));
+    };
+
+    // One request for any photo (Julian, 2027-01-01): the model decides whether
+    // it shows a nutrition panel or a meal, then does that job in the same
+    // reply. A separate detection request would make every photo slower. The
+    // two instructions are the same text that the single-purpose calls use.
+    const analysePhoto = (file, key, quiet) => callVision(file,
+`This photo shows either the nutrition panel of a packaged product or food to log. First decide which, then follow ONLY the matching section below.
+
+LABEL: a nutrition information panel is the main subject, and its numbers are large enough to read. Follow SECTION LABEL, and put "kind": "label" first in the JSON. A label needs no estimating: copy the printed numbers and answer straight away.
+MEAL: everything else. This includes a plate or a drink, loose food, a pack shown from the front with no readable panel, and a meal where a pack or its panel is only in the background. Follow SECTION MEAL, and put "kind": "meal" first in the JSON.
+
+=== SECTION LABEL ===
+${LABEL_PROMPT}
+
+=== SECTION MEAL ===
+${foodPrompt()}`,
+      key, undefined, quiet);
+    // The shape decides if the model leaves "kind" out.
+    const isLabelReply = (r) => r.kind === 'label' || (r.kind !== 'meal' && !r.items && r.calories == null && !!(r.per_serving || r.per_100g));
+    // A label that finishes with nobody there to enter the amount: one serving,
+    // or 100 g if the pack gives no serving. Null if no energy could be read.
+    const labelEntry = (label) => {
+      const sv = label.per_serving?.calories != null, v = sv ? label.per_serving : label.per_100g;
+      if (!v || v.calories == null) return null;
+      return {
+        name: label.product_name || 'Packaged food',
+        portion: sv ? `1 serving${label.serving_size_g ? ` (${label.serving_size_g}g)` : ''}` : '100g',
+        calories: Math.round(v.calories), protein: Math.round(v.protein_g || 0), carbs: Math.round(v.carbs_g || 0), fat: Math.round(v.fat_g || 0),
+        labelData: label, source: 'label'
+      };
     };
 
     const analyseFoodDescription = (description, key) => callText(
@@ -1488,7 +1517,9 @@ ${packs.join('\n')}
       // id, so a close between the two steps cannot log the meal twice.
       const finish = async (id, reply) => {
         const it = items.get(id); if (!it) return;
-        if (await deliver(it, foodResult(reply))) await remove(id);
+        const entry = isLabelReply(reply) ? labelEntry(normaliseLabel(reply)) : foodResult(reply);
+        if (!entry) { held.delete(id); left.delete(id); update(id, { stopped: true, error: 'The label could not be read. Take the photo again.' }); return; }
+        if (await deliver(it, entry)) await remove(id);
         else { held.delete(id); left.delete(id); update(id, { stopped: true, error: 'The entry could not be saved.' }); }
       };
       const fail = (id, e) => {
@@ -1506,7 +1537,7 @@ ${packs.join('\n')}
           const it = [...items.values()].find(x => !held.has(x.id) && !x.stopped);
           if (!it) return;
           running = it.id; emit();
-          try { await finish(it.id, await analyseFoodImage(it.data, key, undefined, true)); }
+          try { await finish(it.id, await (it.food ? analyseFoodImage(it.data, key, undefined, true) : analysePhoto(it.data, key, true))); }
           catch (e) {
             logError('photo_queue', e, null);
             fail(it.id, e); return; // the next open, reconnect or minute tries again
@@ -1529,8 +1560,9 @@ ${packs.join('\n')}
           run();
         },
         run,
-        hold: async (data, date) => {
-          const it = { id: uid(), data, date, ts: Date.now(), tries: 0, error: null, stopped: false };
+        // `food`: the user said it is not a label, so do not decide again.
+        hold: async (data, date, food) => {
+          const it = { id: uid(), data, date, food: !!food, ts: Date.now(), tries: 0, error: null, stopped: false };
           held.add(it.id);
           await save(it);
           items.set(it.id, it);
@@ -1755,7 +1787,7 @@ ${packs.join('\n')}
     }
     const EntryPhoto = ({ item, maxHeight }) => <ZoomablePreview src={usePhoto(item)} maxHeight={maxHeight}/>;
 
-    function ZoomablePreview({ src, maxHeight = 240 }) {
+    function ZoomablePreview({ src, maxHeight = 240, corner }) {
       const [open, setOpen] = useState(false);
       if (!src) return null;
       return (
@@ -1774,6 +1806,7 @@ ${packs.join('\n')}
             }}>
               <IconMaximize size={12}/> Zoom
             </div>
+            {corner}
           </div>
           {open && <ImageLightbox src={src} onClose={() => setOpen(false)}/>}
         </>
@@ -1786,7 +1819,7 @@ ${packs.join('\n')}
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2026-12-29a-fold-layout';
+    const BUILD_VERSION = '2027-01-01a-one-photo';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -2060,7 +2093,6 @@ ${packs.join('\n')}
 
     function PhotoRecoveryBanner({ beacon, onPick, onDismiss }) {
       const L = useLayout();
-      const isLabel = beacon?.extra?.source?.startsWith('label');
       // Detect if running as installed standalone PWA
       const isStandalone = window.matchMedia?.('(display-mode: standalone)').matches
         || window.navigator.standalone === true;
@@ -2074,7 +2106,7 @@ ${packs.join('\n')}
         }}>
           <div style={{ flex: 1 }}>
             <div style={{ fontWeight: 600, fontSize: 15, marginBottom: 4 }}>
-              Your {isLabel ? 'label' : 'food'} photo is saved
+              Your photo is saved
             </div>
             <div style={{ fontSize: 13, color: C.inkSoft, lineHeight: 1.45 }}>
               The page reloaded during capture, but the photo is in your gallery. Tap below and pick the most recent shot to continue.
@@ -2106,11 +2138,9 @@ ${packs.join('\n')}
       const L = useMeasuredLayout();
       const [view, setView] = useState('today');
       const [addOpen, setAddOpen] = useState(false);
-      const [addInitialTab, setAddInitialTab] = useState('photo');
       const [addInitialFile, setAddInitialFile] = useState(null);
       const [pendingPhotoRecovery, setPendingPhotoRecovery] = useState(null);
       const recoveryFileRef = useRef(null);
-      const recoveryTabRef = useRef('photo');
       const [editEntry, setEditEntry] = useState(null); // { entry, date }
       // The day the Today tab is showing. Arrows step it; + logs to it.
       const [viewDate, setViewDate] = useState(todayStr());
@@ -2214,8 +2244,9 @@ ${packs.join('\n')}
       useEffect(() => {
         photoQueue.start(async (it, result) => {
           if ((logsRef.current[it.date] || []).some(e => e.qid === it.id)) return true;
-          const thumb = await dataUrlToBlob(it.data).then(b => compressImageToDataURL(b, 384, 0.8)).catch(() => null);
-          return !!(await addEntry({ ...result, date: it.date, imageData: thumb || undefined, source: 'photo', qid: it.id, unchecked: true }, it.ts));
+          // A label entry keeps no picture, the same as one saved from the sheet.
+          const thumb = result.source === 'label' ? null : await dataUrlToBlob(it.data).then(b => compressImageToDataURL(b, 384, 0.8)).catch(() => null);
+          return !!(await addEntry({ source: 'photo', ...result, date: it.date, imageData: thumb || undefined, qid: it.id, unchecked: true }, it.ts));
         });
         const go = () => { if (!document.hidden) photoQueue.run(); };
         window.addEventListener('online', go);
@@ -2448,14 +2479,13 @@ ${packs.join('\n')}
             )}
           </div>
 
-          <TabBar view={view} setView={setView} onAdd={() => { setAddInitialTab('photo'); setAddOpen(true); }} />
+          <TabBar view={view} setView={setView} onAdd={() => setAddOpen(true)} />
           <UpdateBar/>
 
           {pendingPhotoRecovery && (
             <PhotoRecoveryBanner
               beacon={pendingPhotoRecovery}
               onPick={() => {
-                recoveryTabRef.current = pendingPhotoRecovery.extra?.source?.startsWith('label') ? 'label' : 'food';
                 setPendingPhotoRecovery(null);
                 // Open gallery directly in the same user gesture
                 recoveryFileRef.current?.click();
@@ -2465,13 +2495,12 @@ ${packs.join('\n')}
           )}
 
           {/* App-level recovery picker: opens the gallery directly from the
-              recovery banner tap, then routes the chosen file into the Photo
-              or Label tab pre-loaded so it processes immediately. */}
+              recovery banner tap, then opens the sheet with the chosen file so
+              it processes immediately. */}
           <input ref={recoveryFileRef} type="file" accept="image/*" style={{ display: 'none' }}
             onChange={(e) => {
               const f = e.target.files?.[0];
               if (!f) return;
-              setAddInitialTab(recoveryTabRef.current === 'label' ? 'label' : 'photo');
               setAddInitialFile(f);
               setAddOpen(true);
               e.target.value = '';
@@ -2486,7 +2515,6 @@ ${packs.join('\n')}
               apiKey={apiKey}
               favourites={favourites}
               logs={logs}
-              initialTab={addInitialTab}
               initialFile={addInitialFile}
               initialDate={view === 'today' ? viewDate : today}
               onClose={() => { setAddOpen(false); setAddInitialFile(null); }}
@@ -2854,7 +2882,7 @@ ${packs.join('\n')}
                 }}>{detail}</div>
               )}
               {entry.unchecked && (
-                <div style={{ fontSize: 12, color: C.accent, fontWeight: 500, marginTop: 2 }}>New estimate. Tap to check it.</div>
+                <div style={{ fontSize: 12, color: C.accent, fontWeight: 500, marginTop: 2 }}>{entry.source === 'label' ? 'New label. Tap to set the amount.' : 'New estimate. Tap to check it.'}</div>
               )}
               <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 2 }} className="num">
                 P {Math.round(entry.protein)}g · C {Math.round(entry.carbs)}g · F {Math.round(entry.fat)}g
@@ -2922,8 +2950,9 @@ ${packs.join('\n')}
     }
 
     // ====================== ADD SHEET ======================
-    function AddSheet({ onClose, onSave, onQuick, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite, initialTab, initialFile, initialDate }) {
-      const [tab, setTab] = useState(initialTab || 'photo');
+    function AddSheet({ onClose, onSave, onQuick, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite, initialFile, initialDate }) {
+      const [tab, setTab] = useState('photo');
+      const [camera, setCamera] = useState(false);
       const [logDate, setLogDate] = useState(initialDate || todayStr());
       const wrappedSave = (entry) => onSave({ ...entry, date: logDate });
       // While a photo is being analysed or an estimate is waiting to be saved,
@@ -2947,30 +2976,33 @@ ${packs.join('\n')}
           actions={logDate !== todayStr() && (
             <button onClick={() => setLogDate(todayStr())} style={{ background: 'transparent', border: 'none', color: C.accent, fontSize: 13, padding: '8px 2px', fontWeight: 600 }}>Today</button>
           )}>
-            <div style={{ display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 14 }}>
-              {[{v:'photo',l:'Photo'},{v:'label',l:'Label'},{v:'manual',l:'Describe'},{v:'saved',l:'Saved'}].map(o => (
-                <button key={o.v} onClick={() => { setOpened(null); setTab(o.v); }} style={{
-                  flex: 1, border: 'none', padding: '10px 4px', borderRadius: 7,
-                  background: tab === o.v ? C.ink : 'transparent',
-                  color: tab === o.v ? C.bg : C.inkMuted,
-                  fontWeight: tab === o.v ? 500 : 400, fontSize: 14
-                }}>{o.l}</button>
-              ))}
-            </div>
-            {tab === 'photo' && <PhotoTab key="photo" onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="food" onHold={setHold} logDate={logDate} onClose={onClose}/>}
+            {/* Photo is an action, not a tab: it opens the camera at once. The other
+                two switch what shows below, and a second tap goes back. The row
+                hides while a photo is in hand, which leaves its height to the result. */}
+            {!(tab === 'photo' && hold) && (
+              <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
+                <button onClick={() => { setOpened(null); setTab('photo'); if (apiKey) setCamera(true); }} style={cameraBtn}>
+                  <IconCamera size={22} sw={2}/><span>Photo</span>
+                </button>
+                {[{v:'manual',l:'Describe'},{v:'saved',l:'Saved'}].map(o => (
+                  <button key={o.v} aria-pressed={tab === o.v} onClick={() => { setOpened(null); setTab(tab === o.v ? 'photo' : o.v); }}
+                    style={{ ...libraryBtn, ...(tab === o.v ? { background: C.ink, color: C.bg, border: `1px solid ${C.ink}` } : {}) }}>{o.l}</button>
+                ))}
+              </div>
+            )}
+            {tab === 'photo' && <PhotoTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} camera={camera} setCamera={setCamera} onHold={setHold} logDate={logDate} onClose={onClose}/>}
             {tab === 'photo' && !hold && (
               <UsualMeals logs={logs} favourites={favourites}
                 onLog={(item, n) => onQuick(item, n, logDate)}
                 onOpen={(item) => { setOpened(item); setTab('saved'); }}/>
             )}
-            {tab === 'label' && <PhotoTab key="label" onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} fixedMode="label" onHold={setHold}/>}
             {tab === 'manual' && <ManualTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} onHold={setHold}/>}
             {tab === 'saved' && <SavedTab key={opened ? 'opened' : 'list'} initialItem={opened} onLog={(item, n) => onQuick(item, n, logDate)} onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} favourites={favourites} logs={logs} onRemoveFavourite={onRemoveFavourite} onUpsertFavourite={onUpsertFavourite}/>}
         </Sheet>
       );
     }
 
-    // The meals most likely to be logged right now, under the camera buttons.
+    // The meals most likely to be logged right now, under the Photo button.
     // One tap logs a portion. The search looks through every meal ever logged.
     function UsualMeals({ logs, favourites, onLog, onOpen }) {
       const [q, setQ] = useState('');
@@ -3845,10 +3877,28 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    // Photo capture for one analysis type. `fixedMode` ('food' | 'label')
-    // locks which analysis runs and hides the toggle, so this renders as a
-    // dedicated Photo tab or Label tab. Two equal sources: native camera and
-    // file picker. No in-app camera (cannot focus on Samsung S22).
+    function ApiKeyPrompt({ onSet }) {
+      const [k, setK] = useState('');
+      return (
+        <div style={{ background: C.accentSoft, borderRadius: 12, padding: 18, marginBottom: 14 }}>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10 }}>
+            <IconKey size={16}/>
+            <b style={{ fontSize: 14 }}>Anthropic API key needed</b>
+          </div>
+          <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 12, lineHeight: 1.5 }}>
+            Vision calls (food/label photos) use the Anthropic API. Get a key at <b style={{color: C.ink}}>console.anthropic.com</b>, then paste it here. Stored only on this device.
+          </div>
+          <input type="password" value={k} onChange={(e) => setK(e.target.value)}
+            placeholder="sk-ant-..."
+            style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, fontSize: 14, marginBottom: 10, background: C.surface, boxSizing: 'border-box' }}/>
+          <button onClick={() => k && onSet(k)} disabled={!k}
+            style={{ ...primaryBtn, background: C.accent, marginTop: 0, opacity: k ? 1 : 0.4 }}>
+            Save key
+          </button>
+        </div>
+      );
+    }
+
     // In-page camera via getUserMedia. No system camera Intent, so Android
     // never backgrounds and kills the page (the cause of the reload). On
     // multi-lens phones (S22+ has wide/ultrawide/telephoto) the default rear
@@ -3859,7 +3909,7 @@ Return ONLY a JSON object (no markdown, no preamble):
     const cameraErrMsg = (e) => {
       const n = e && e.name;
       if (n === 'NotAllowedError' || n === 'SecurityError')
-        return 'Camera access is blocked. Allow the camera for this site in Chrome settings, then reopen.';
+        return 'Camera access is blocked. Allow the camera for this site in Chrome settings, then tap Try again.';
       if (n === 'NotFoundError' || n === 'OverconstrainedError')
         return 'No usable camera was found on this device.';
       if (n === 'NotReadableError')
@@ -3867,7 +3917,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       return (e && e.message) ? e.message : 'Could not start the camera.';
     };
 
-    function InAppCamera({ onCapture, onCancel }) {
+    function InAppCamera({ onCapture, onSaved, onCancel }) {
       const L = useLayout();
       const videoRef = useRef(null);
       const streamRef = useRef(null);
@@ -3878,6 +3928,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [busy, setBusy] = useState(false);
       const [canTapFocus, setCanTapFocus] = useState(false);
       const [reticle, setReticle] = useState(null);
+      const [attempt, setAttempt] = useState(0); // Try again, after access was refused or the camera was busy
 
       const stopStream = () => {
         if (streamRef.current) {
@@ -3957,6 +4008,17 @@ Return ONLY a JSON object (no markdown, no preamble):
           }
         })();
         return () => { cancelled = true; stopStream(); };
+      }, [attempt]);
+      const retry = () => { setErr(null); setReady(false); setBusy(false); setAttempt(n => n + 1); };
+
+      // Android can end the camera while the picker or another app is in front.
+      useEffect(() => {
+        const back = () => {
+          const t = streamRef.current && streamRef.current.getVideoTracks()[0];
+          if (!document.hidden && t && t.readyState === 'ended') retry();
+        };
+        document.addEventListener('visibilitychange', back);
+        return () => document.removeEventListener('visibilitychange', back);
       }, []);
 
       const switchCam = async () => {
@@ -4029,7 +4091,11 @@ Return ONLY a JSON object (no markdown, no preamble):
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#fff', padding: 24, textAlign: 'center', gap: 16 }}>
               <div style={{ fontSize: 16, fontWeight: 600 }}>Camera unavailable</div>
               <div style={{ fontSize: 13, opacity: 0.85, lineHeight: 1.5 }}>{err}</div>
-              <button onClick={onCancel} style={{ marginTop: 8, padding: '12px 24px', borderRadius: 10, background: '#fff', color: '#000', border: 'none', fontSize: 15, fontWeight: 500 }}>Close</button>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 10, width: '100%', maxWidth: 280, marginTop: 8 }}>
+                {[['Choose a saved photo', onSaved], ['Try again', retry], ['Close', onCancel]].map(([l, go], i) => (
+                  <button key={l} onClick={go} style={{ padding: '13px 20px', borderRadius: 10, background: i ? 'rgba(255,255,255,0.15)' : '#fff', color: i ? '#fff' : '#000', border: 'none', fontSize: 15, fontWeight: 500, fontFamily: fonts.body }}>{l}</button>
+                ))}
+              </div>
             </div>
           ) : (
             <>
@@ -4044,18 +4110,25 @@ Return ONLY a JSON object (no markdown, no preamble):
                 {reticle && (
                   <div style={{ position: 'absolute', left: reticle.x - 30, top: reticle.y - 30, width: 60, height: 60, border: '2px solid #fff', borderRadius: 4, pointerEvents: 'none', animation: 'macroFocusPulse 0.9s ease-out forwards' }}/>
                 )}
+                <button onClick={(e) => { e.stopPropagation(); stopStream(); onCancel(); }} aria-label="Close the camera" style={{
+                  position: 'absolute', top: 'calc(12px + env(safe-area-inset-top, 0px))', left: 'calc(12px + env(safe-area-inset-left, 0px))',
+                  width: 44, height: 44, borderRadius: 22, border: 'none', background: 'rgba(0,0,0,0.5)', color: '#fff',
+                  display: 'flex', alignItems: 'center', justifyContent: 'center'
+                }}><IconX size={22}/></button>
                 {ready && (
                   <div style={{ position: 'absolute', bottom: 12, left: 0, right: 0, textAlign: 'center', color: '#fff', opacity: 0.6, fontSize: 11, pointerEvents: 'none' }}>
-                    Hold about 15cm away{canTapFocus ? ' · tap to focus' : ''}
+                    Food, or a label from about 15cm{canTapFocus ? ' · tap to focus' : ''}
                   </div>
                 )}
               </div>
               <div style={L.rail
                 ? { padding: '24px 20px', paddingRight: 'calc(20px + env(safe-area-inset-right, 0px))', background: '#000', display: 'flex', flexDirection: 'column-reverse', alignItems: 'center', justifyContent: 'space-between' }
                 : { padding: '14px 24px', paddingBottom: 'calc(20px + env(safe-area-inset-bottom, 0px))', background: '#000', display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-                <button onClick={() => { stopStream(); onCancel(); }} style={{ background: 'transparent', color: '#fff', border: 'none', fontSize: 15, padding: '12px 4px', minWidth: 64, textAlign: 'left' }}>Cancel</button>
-                <button onClick={capture} disabled={!ready || busy} style={{ width: 72, height: 72, borderRadius: 36, background: '#fff', border: '4px solid rgba(255,255,255,0.4)', cursor: 'pointer', opacity: ready && !busy ? 1 : 0.4 }}/>
-                <div style={{ minWidth: 64, textAlign: 'right' }}>
+                <button onClick={onSaved} disabled={busy} style={{ width: 76, background: 'transparent', color: '#fff', border: 'none', padding: '8px 0', display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 5, fontSize: 12, fontFamily: fonts.body }}>
+                  <IconImage size={24}/><span>Saved photo</span>
+                </button>
+                <button onClick={capture} disabled={!ready || busy} aria-label="Take the photo" style={{ width: 72, height: 72, borderRadius: 36, background: '#fff', border: '4px solid rgba(255,255,255,0.4)', cursor: 'pointer', opacity: ready && !busy ? 1 : 0.4 }}/>
+                <div style={{ width: 76, textAlign: 'center' }}>
                   {cams.length > 1 && (
                     <button onClick={switchCam} disabled={busy} style={{ background: 'rgba(255,255,255,0.15)', color: '#fff', border: 'none', borderRadius: 18, padding: '8px 12px', fontSize: 12 }}>
                       Lens {camIdx + 1}/{cams.length}
@@ -4069,8 +4142,12 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function PhotoTab({ onSave, apiKey, onSetApiKey, initialFile, fixedMode, onHold, logDate, onClose }) {
-      const [mode, setMode] = useState(fixedMode || 'food');
+    // Everything that happens to one photo: the camera, the read, and then the
+    // label calculator or the meal estimate. Nothing asks which kind it is. The
+    // model decides in the same request, and a wrong call is one tap to fix.
+    function PhotoTab({ onSave, apiKey, onSetApiKey, initialFile, camera, setCamera, onHold, logDate, onClose }) {
+      const [kind, setKind] = useState(null);       // 'food' | 'label', once known
+      const [reading, setReading] = useState(null); // the kind being read, null while undecided
       const [preview, setPreview] = useState(null);
       const [visionData, setVisionData] = useState(null);
       const [thumb, setThumb] = useState(null);   // 256px copy kept with the entry
@@ -4090,8 +4167,8 @@ Return ONLY a JSON object (no markdown, no preamble):
 
       const fileRef = useRef();
       const firstRead = useRef(null); // the first estimate, to compare with what is saved
-      const lastFile = useRef(null); // so a failed analysis can be tried again
-      const [cameraOpen, setCameraOpen] = useState(false);
+      const last = useRef({}); // { file, info, force }: what a failed read needs to try again
+      const turn = useRef(0);  // a retake makes the read before it stale
       useEffect(() => { if (onHold) onHold(!!preview); return () => { if (onHold) onHold(false); }; }, [!!preview]);
 
       // This photo's place in the queue. `left` is set when the user leaves it to
@@ -4114,86 +4191,102 @@ Return ONLY a JSON object (no markdown, no preamble):
         onClose();
       };
 
-      const reset = () => {
-        dropQueued();
-        setPreview(null); setVisionData(null); setErr(null);
-        setResult(null); setRefineOpen(false); setRefineText(''); setCorrections([]);
-        setLabel(null); setGrams(''); setName('');
-        setAmountBy('grams'); setServings(1);
+      const showLabel = (r) => {
+        dropQueued(); // the user must enter the amount, so it cannot finish alone
+        setKind('label'); setLabel(r); setResult(null);
+        setName(r.product_name || '');
+        setGrams(r.serving_size_g ? String(r.serving_size_g) : '');
+        // Grams is the default, but it needs a serving weight or a per-100g
+        // column. With neither, only Servings can give a figure.
+        const gramsWork = r.serving_size_g || r.per_100g?.calories != null;
+        setAmountBy(!gramsWork && r.per_serving?.calories != null ? 'servings' : 'grams'); setServings(1);
+      };
+      const showFood = (r) => {
+        setKind('food'); setResult(foodResult(r)); setLabel(null);
+        firstRead.current = { name: r.name || 'Food', portion: r.portion_estimate || '', calories: num(r.calories) };
       };
 
-      const handle = async (f, forcedMode) => {
+      // `force` is the kind the user picked after a wrong call. The result on
+      // screen stays until the new one arrives, so a failed re-read loses nothing.
+      const read = async (vd, force) => {
+        const me = ++turn.current;
+        const { info } = last.current;
+        last.current.force = force;
+        dropQueued();
+        const mine = queued.current;
+        setErr(null); setLoading(true); setReading(force || null);
+        setRefineOpen(false); setRefineText(''); setCorrections([]);
+        try {
+          if (force === 'label') {
+            const r = await analyseLabelImage(vd, apiKey);
+            if (me === turn.current) showLabel(r);
+          } else {
+            // Not awaited: writing the photo down must not delay the request.
+            const kept = photoQueue.hold(vd, logDate || todayStr(), force === 'food').then((id) => {
+              mine.id = id;
+              if (gone.current || queued.current !== mine) photoQueue.remove(id); else setCanLeave(true);
+            }).catch(() => {});
+            const r = await (force === 'food' ? analyseFoodImage(vd, apiKey) : analysePhoto(vd, apiKey));
+            await kept;
+            if (mine.left) { await photoQueue.finish(mine.id, r); beaconPhotoEnd(); return; }
+            if (me === turn.current) { if (!force && isLabelReply(r)) showLabel(normaliseLabel(r)); else showFood(r); }
+          }
+          beaconPhotoEnd();
+        } catch (e) {
+          beaconPhotoEnd();
+          logError(force === 'label' ? 'label_capture' : 'photo_capture', e, info);
+          if (mine.left) { photoQueue.fail(mine.id, e); return; }
+          if (me !== turn.current) return;
+          if (classifyError(e).kind === 'no_key') setErr('NO_KEY');
+          else setErr(`${errLine(e)} [${info.sizeMB}MB, ${info.fileType}]`);
+        } finally { if (me === turn.current) setLoading(false); }
+      };
+
+      const handle = async (f) => {
         if (!f) return;
-        lastFile.current = f;
-        const useMode = forcedMode || mode;
-        const sizeMB = (f.size / 1048576).toFixed(1);
+        const me = ++turn.current;
+        const info = { sizeMB: (f.size / 1048576).toFixed(1), fileType: f.type || 'unknown type' };
+        last.current = { file: f, info };
         // Preserve the source set at button-tap, add file info.
         let prevBeacon = null;
         try { prevBeacon = JSON.parse(localStorage.getItem(PHOTO_BEACON_KEY) || 'null'); } catch (_) {}
         beaconPhotoStart({
           ...(prevBeacon?.extra || {}),
-          sizeMB, type: f.type, name: f.name, stage: 'file-received'
+          sizeMB: info.sizeMB, type: f.type, name: f.name, stage: 'file-received'
         });
         const previewUrl = URL.createObjectURL(f);
         dropQueued();
-        const mine = queued.current;
-        setPreview(previewUrl);
-        setErr(null); setResult(null); setLabel(null);
-        setRefineOpen(false); setRefineText(''); setCorrections([]);
+        setPreview(previewUrl); setVisionData(null); setThumb(null);
+        setErr(null); setResult(null); setLabel(null); setKind(null); setReading(null);
         setLoading(true);
-        try {
-          const vd = await compressForVision(f);
-          setVisionData(vd);
-          setPreview(vd);
-          URL.revokeObjectURL(previewUrl);
-          // Copy kept with the entry, for History, Edit and re-analysis after an
-          // edit. 384 px at 0.8 is about 25 KB: sharp on a phone screen, and
-          // about 2.5x the old 256 px at 0.7, which looked mushy.
-          // Made from the 1600 px vision image, not the camera original, and
-          // not awaited: decoding a 12 MP original a second time held the AI
-          // request back by up to a second on the phone for no benefit.
-          setThumb(null);
-          dataUrlToBlob(vd).then(b => compressImageToDataURL(b, 384, 0.8)).then(setThumb).catch(() => setThumb(null));
-
-          if (useMode === 'label') {
-            const r = await analyseLabelImage(vd, apiKey);
-            setLabel(r);
-            setName(r.product_name || '');
-            if (r.serving_size_g) setGrams(String(r.serving_size_g));
-            // Grams is the default, but it needs a serving weight or a per-100g
-            // column. With neither, only Servings can give a figure.
-            const gramsWork = r.serving_size_g || r.per_100g?.calories != null;
-            setAmountBy(!gramsWork && r.per_serving?.calories != null ? 'servings' : 'grams'); setServings(1);
-          } else {
-            // Not awaited: writing the photo down must not delay the request.
-            const kept = photoQueue.hold(vd, logDate || todayStr()).then((id) => {
-              mine.id = id;
-              if (gone.current || queued.current !== mine) photoQueue.remove(id); else setCanLeave(true);
-            }).catch(() => {});
-            const r = await analyseFoodImage(vd, apiKey);
-            await kept;
-            if (mine.left) { await photoQueue.finish(mine.id, r); beaconPhotoEnd(); return; }
-            setResult(foodResult(r));
-            firstRead.current = { name: r.name || 'Food', portion: r.portion_estimate || '', calories: num(r.calories) };
-          }
+        let vd;
+        try { vd = await compressForVision(f); }
+        catch (e) {
           beaconPhotoEnd();
-        } catch (e) {
-          URL.revokeObjectURL(previewUrl);
-          beaconPhotoEnd();
-          const stage = useMode === 'label' ? 'label_capture' : 'photo_capture';
-          logError(stage, e, { sizeMB, fileType: f.type || 'unknown' });
-          if (mine.left) { photoQueue.fail(mine.id, e); return; }
-          if (classifyError(e).kind === 'no_key') setErr('NO_KEY');
-          else setErr(`${errLine(e)} [${sizeMB}MB, ${f.type || 'unknown type'}]`);
-        } finally { setLoading(false); }
+          logError('photo_capture', e, info);
+          if (me === turn.current) { setErr(`${errLine(e)} [${info.sizeMB}MB, ${info.fileType}]`); setLoading(false); }
+          return;
+        } finally { setTimeout(() => URL.revokeObjectURL(previewUrl), 1000); }
+        if (me !== turn.current || gone.current) return;
+        setVisionData(vd);
+        setPreview(vd);
+        // Copy kept with the entry, for History, Edit and re-analysis after an
+        // edit. 384 px at 0.8 is about 25 KB: sharp on a phone screen, and
+        // about 2.5x the old 256 px at 0.7, which looked mushy.
+        // Made from the 1600 px vision image, not the camera original, and
+        // not awaited: decoding a 12 MP original a second time held the AI
+        // request back by up to a second on the phone for no benefit.
+        dataUrlToBlob(vd).then(b => compressImageToDataURL(b, 384, 0.8)).then(t => { if (me <= turn.current && last.current.file === f) setThumb(t); }).catch(() => {});
+        await read(vd);
       };
+      const again = () => { if (visionData) read(visionData, last.current.force); else handle(last.current.file); };
 
-      // Photo recovery: process a pre-picked file once, in this tab's mode.
+      // Photo recovery: process a pre-picked file once.
       const didInit = useRef(false);
       useEffect(() => {
         if (initialFile && !didInit.current) {
           didInit.current = true;
-          handle(initialFile, fixedMode || 'food');
+          handle(initialFile);
         }
       }, [initialFile]);
 
@@ -4205,17 +4298,7 @@ Return ONLY a JSON object (no markdown, no preamble):
         try {
           const ctx = corrList.length ? corrList.map((c, i) => `${i + 1}. ${c}`).join('\n') : undefined;
           const r = await analyseFoodImage(visionData, apiKey, ctx);
-          setResult({
-            name: r.name || 'Food',
-            portion: r.portion_estimate || '',
-            portionVisual: r.portion_visual || '',
-            items: normaliseItems(r.items),
-            calories: num(r.calories), protein: num(r.protein_g),
-            carbs: num(r.carbs_g), fat: num(r.fat_g),
-            confidence: r.confidence || 'medium', notes: r.notes || '',
-            questions: Array.isArray(r.questions) ? r.questions.filter(q => q) : [],
-            learnedUsed: typeof r.learned_used === 'string' ? r.learned_used.trim() : ''
-          });
+          setResult(foodResult(r));
           setCorrections(corrList);
           return true;
         } catch (e) {
@@ -4323,68 +4406,41 @@ Return ONLY a JSON object (no markdown, no preamble):
 
       if (!apiKey) return <ApiKeyPrompt onSet={onSetApiKey}/>;
 
-      const launch = (which) => {
-        if (which === 'camera') { setCameraOpen(true); return; }
-        beaconPhotoStart({ source: `${mode}-file` });
-        fileRef.current?.click();
-      };
+      const wrong = !loading && (kind === 'label' ? { l: 'Not a label? Estimate it as food', to: 'food' } : kind === 'food' ? { l: 'Not food? Read it as a label', to: 'label' } : null);
+      const retake = <button onClick={() => setCamera(true)} style={{ ...secondaryBtn, marginTop: 10 }}>Take a different photo</button>;
 
       return (
         <div>
-          {cameraOpen && (
+          {camera && (
             <InAppCamera
-              onCapture={(f) => { setCameraOpen(false); handle(f, mode); }}
-              onCancel={() => setCameraOpen(false)}
+              onCapture={(f) => { setCamera(false); handle(f); }}
+              onSaved={() => { beaconPhotoStart({ source: 'photo-file' }); fileRef.current?.click(); }}
+              onCancel={() => { beaconPhotoEnd(); setCamera(false); }}
             />
           )}
+          {/* The camera stays open behind the picker, so backing out of the picker returns to it. */}
           <input ref={fileRef} type="file" accept="image/*"
-            onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; handle(f); }} style={{ display: 'none' }}/>
+            onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) { setCamera(false); handle(f); } }} style={{ display: 'none' }}/>
 
           {!preview ? (
-            <div>
-              {!fixedMode && (
-                <>
-                  <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 8, fontWeight: 500 }}>
-                    What are you photographing?
-                  </div>
-                  <div style={{ display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 8 }}>
-                    {[{v:'food',l:'The food'},{v:'label',l:'A label'}].map(o => (
-                      <button key={o.v} onClick={() => setMode(o.v)} style={{
-                        flex: 1, border: 'none', padding: '10px 8px', borderRadius: 7,
-                        background: mode === o.v ? C.ink : 'transparent',
-                        color: mode === o.v ? C.bg : C.inkMuted,
-                        fontWeight: mode === o.v ? 500 : 400, fontSize: 14,
-                        fontFamily: fonts.body, cursor: 'pointer'
-                      }}>{o.l}</button>
-                    ))}
-                  </div>
-                </>
-              )}
-              <div style={{ display: 'flex', gap: 8 }}>
-                <button onClick={() => launch('camera')} style={cameraBtn}>
-                  <IconCamera size={22} sw={2}/>
-                  <span>Take photo</span>
-                </button>
-                <button onClick={() => launch('file')} style={libraryBtn}>
-                  <IconImage size={16}/>
-                  <span>Choose file</span>
-                </button>
-              </div>
-              <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 10, lineHeight: 1.45 }}>
-                {mode === 'label'
-                  ? 'Photograph the nutrition panel, then enter the grams or servings you ate.'
-                  : 'Claude estimates the portion and the macros.'}
-              </div>
+            <div style={{ fontSize: 12, color: C.inkMuted, lineHeight: 1.45 }}>
+              Photograph the food or its nutrition label. Macro works out which it is.
             </div>
           ) : (
             <div>
-              <ZoomablePreview src={preview} maxHeight={(result || label) ? 120 : (mode === 'label' ? 260 : 220)}/>
+              <ZoomablePreview src={preview} maxHeight={(result || label) ? 120 : 240} corner={wrong && (
+                <button onClick={(e) => { e.stopPropagation(); read(visionData, wrong.to); }} style={{
+                  position: 'absolute', left: 8, bottom: 8, minHeight: 36, border: 'none', borderRadius: 8, padding: '6px 11px',
+                  background: 'rgba(0,0,0,0.65)', color: '#fff', fontSize: 13, fontWeight: 500, fontFamily: fonts.body
+                }}>{wrong.l}</button>
+              )}/>
               {loading && (
-                <AiStatus label={mode === 'label' ? 'Reading the label' : (corrections.length || result ? 'Refining the estimate' : 'Analysing your food')}/>
+                <AiStatus label={reading === 'label' ? 'Reading the label' : reading === 'food' ? 'Estimating the food' : kind === 'food' ? 'Refining the estimate' : 'Reading your photo'}/>
               )}
-              {loading && canLeave && !result && (
+              {loading && canLeave && !result && !label && (
                 <button onClick={leave} style={{ ...secondaryBtn, marginTop: 10 }}>Close and log it when it is ready</button>
               )}
+              {loading && !result && !label && retake}
               {err === 'NO_KEY' ? (
                 <ApiKeyPrompt onSet={onSetApiKey}/>
               ) : err && (
@@ -4392,29 +4448,22 @@ Return ONLY a JSON object (no markdown, no preamble):
               )}
               {err && !loading && !result && !label && (
                 <div>
-                  <button onClick={() => handle(lastFile.current, mode)} style={{ ...primaryBtn, marginTop: 10 }}>Try again</button>
+                  <button onClick={again} style={{ ...primaryBtn, marginTop: 10 }}>Try again</button>
                   {canLeave && err !== 'NO_KEY' && <button onClick={leave} style={{ ...secondaryBtn, marginTop: 10 }}>Keep the photo and estimate it later</button>}
-                  <button onClick={reset} style={{ ...secondaryBtn, marginTop: 10 }}>Use a different photo</button>
+                  {retake}
                 </div>
               )}
 
               {/* LABEL RESULT */}
-              {mode === 'label' && label && !loading && (
+              {kind === 'label' && label && !loading && (
                 <div>
-                  <Field label="Product name">
-                    <TextInput value={name} onChange={setName} placeholder="e.g. Greek yoghurt"/>
-                  </Field>
-                  <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 10, padding: 14, marginBottom: 16, fontSize: 13, color: C.inkMuted }}>
-                    <div style={{ marginBottom: 6, fontWeight: 500, color: C.ink }}>Extracted from label</div>
-                    {label.serving_size_text && <div>Serving: <span className="num">{label.serving_size_text}</span></div>}
-                    {label.servings_per_pack > 0 && <div>Servings per pack: <span className="num">{label.servings_per_pack}</span></div>}
-                    {label.per_serving?.calories != null && (
-                      <div className="num">Per serving: {label.per_serving.calories} kcal · P {label.per_serving.protein_g ?? '?'}g · C {label.per_serving.carbs_g ?? '?'}g · F {label.per_serving.fat_g ?? '?'}g</div>
-                    )}
-                    {label.per_100g?.calories != null && (
-                      <div className="num" style={{ color: C.inkSoft }}>Per 100g: {label.per_100g.calories} kcal · P {label.per_100g.protein_g ?? '?'}g · C {label.per_100g.carbs_g ?? '?'}g · F {label.per_100g.fat_g ?? '?'}g</div>
-                    )}
-                  </div>
+                  {computed ? (
+                    <div style={{ position: 'sticky', top: 0, zIndex: 2, background: C.bg, paddingBottom: 10 }}>
+                      <button onClick={saveLabel} style={{ ...primaryBtn, marginTop: 0 }}>Add to today</button>
+                    </div>
+                  ) : !(label.per_serving?.calories != null || label.per_100g?.calories != null) && (
+                    <div style={{ ...errBox, marginBottom: 12 }}><IconAlert size={16}/><span>Could not read the energy figure on this label. Take the photo again, closer and flat to the panel.</span></div>
+                  )}
                   {canServings && (
                     <div style={{ display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 12 }}>
                       {[{v:'grams',l:'Grams'},{v:'servings',l:'Servings'}].map(o => (
@@ -4479,13 +4528,26 @@ Return ONLY a JSON object (no markdown, no preamble):
                       <span>Could not read {unread.join(' or ')} on this label, so {unread.length > 1 ? 'they are' : 'it is'} counted as 0 g. Retake the photo, or edit the entry after you add it.</span>
                     </div>
                   )}
-                  {computed && <button onClick={saveLabel} style={primaryBtn}>Add to today</button>}
-                  <button onClick={reset} style={{ ...secondaryBtn, marginTop: 10 }}>Use a different photo</button>
+                  <Field label="Product name">
+                    <TextInput value={name} onChange={setName} placeholder="e.g. Greek yoghurt"/>
+                  </Field>
+                  <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 10, padding: 14, marginBottom: 16, fontSize: 13, color: C.inkMuted }}>
+                    <div style={{ marginBottom: 6, fontWeight: 500, color: C.ink }}>Extracted from label</div>
+                    {label.serving_size_text && <div>Serving: <span className="num">{label.serving_size_text}</span></div>}
+                    {label.servings_per_pack > 0 && <div>Servings per pack: <span className="num">{label.servings_per_pack}</span></div>}
+                    {label.per_serving?.calories != null && (
+                      <div className="num">Per serving: {label.per_serving.calories} kcal · P {label.per_serving.protein_g ?? '?'}g · C {label.per_serving.carbs_g ?? '?'}g · F {label.per_serving.fat_g ?? '?'}g</div>
+                    )}
+                    {label.per_100g?.calories != null && (
+                      <div className="num" style={{ color: C.inkSoft }}>Per 100g: {label.per_100g.calories} kcal · P {label.per_100g.protein_g ?? '?'}g · C {label.per_100g.carbs_g ?? '?'}g · F {label.per_100g.fat_g ?? '?'}g</div>
+                    )}
+                  </div>
+                  {retake}
                 </div>
               )}
 
               {/* FOOD RESULT */}
-              {mode === 'food' && result && !loading && (
+              {kind === 'food' && result && !loading && (
                 <div>
                   <EditableResult result={result} setResult={setResult}
                     meta={result.confidence && (
@@ -4566,7 +4628,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                     </div>
                   )}
 
-                  <button onClick={reset} style={{...secondaryBtn, marginTop: 10}}>Use a different photo</button>
+                  {retake}
                 </div>
               )}
             </div>

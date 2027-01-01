@@ -80,7 +80,7 @@ Three external references remain, all deliberate:
 
 ## Repeat meals
 
-`rankMeals` lists each distinct meal by name, most likely first. Recent weeks count more, and so does the same time of day. A meal logged on a later day gives no time of day. The Photo tab of the + sheet shows the first six, and its search covers all meals ever logged.
+`rankMeals` lists each distinct meal by name, most likely first. Recent weeks count more, and so does the same time of day. A meal logged on a later day gives no time of day. The + sheet shows the first six below the Photo button, and its search covers all meals ever logged.
 
 - The row buttons log at once (`quickAdd`): one portion, a half, or a double. The bar with Undo is the way back. A tap on the name opens the editor.
 - A half or a double keeps the single portion in `per`. `singlePortion` reads it, so the next repeat and a new favourite start from one portion. An edit to the entry removes `per`.
@@ -96,6 +96,17 @@ Meal photos live in IndexedDB (`macro_photos`), not in localStorage. An entry or
 - **Unused photos stay.** Nothing removes a photo whose entry was deleted. They are small, and a wrong clean-up loses data.
 - **The `queue` store** holds photos that wait for an estimate. See "Photo queue".
 
+## One photo button
+
+Photo in the + sheet opens the camera immediately (2027-01-01). Julian does not select food or label.
+
+- `analysePhoto` sends one request with the label instructions and the meal instructions. The model decides, does that one job, and puts `kind` in the reply. A separate detection request makes each photo slower, so do not add one.
+- A label reply goes to `normaliseLabel` and the label calculator. A meal reply goes to `foodResult`.
+- The detection request uses the effort from Settings, because the kind is not known before the reply. `analyseLabelImage` (always low effort) runs only when the user corrects a wrong decision.
+- The button on the photo corrects a wrong decision. It uses the prompt for that one kind. The old result stays on the screen until the new one arrives.
+- `turn` in `PhotoTab` makes an old reply harmless after a retake.
+- The Saved photo button is on the camera page. The page stays open behind the picker. The native camera app cannot show this button, and Android can stop the browser while that app is open.
+
 ## Photo queue
 
 `photoQueue` writes each meal photo to the phone when the request starts. A photo is `held` while its sheet is open, and it leaves the queue when the user saves or discards it. A photo in the queue that is not held gets its estimate in the background, one at a time. The app logs it on the day it was taken, with `unchecked: true`. To open the entry clears that flag.
@@ -103,7 +114,7 @@ Meal photos live in IndexedDB (`macro_photos`), not in localStorage. An entry or
 - The queue runs when the app opens, comes to the front or comes online, and each minute. A web app cannot run after Android closes it, so an estimate that was cut off finishes on the next open.
 - A network failure waits without a limit. Other failures stop after two tries, or five for an overloaded service, and Today shows Try again.
 - The entry keeps the queue id as `qid`, so a close between the log and the removal cannot log a meal twice.
-- Labels do not use the queue, because the user must enter the amount.
+- A label leaves the queue when the open sheet shows it, because the user must enter the amount. If the user closes the sheet first, the app logs one serving with the mark "New label. Tap to set the amount."
 
 ## Google Drive sync
 
@@ -145,7 +156,7 @@ Three changes remove wait from the photo flow without a change to what the model
 - The add sheet opens a connection to `api.anthropic.com` (`preconnect`) while the camera is open.
 - The add sheet ignores a tap on the dimmed background while a photo, a request or an estimate that is not saved is on screen. The X still closes it.
 
-Label reads always use `low` effort, whatever the Settings choice is (Julian, 2026-12-08). A label read copies printed numbers and the code does the maths, so more thinking only added wait. Meal photos and descriptions keep the Settings effort. Julian did not choose fast mode (`speed: "fast"`, about twice the price). None of this was timed against the live service, because the key is on the phone. If label reads start to misread numbers, remove the `'low'` argument in `analyseLabelImage` first.
+A label read that the user asks for always uses `low` effort (Julian, 2026-12-08). The first read of a photo uses the Settings effort, because it also detects the kind. See "One photo button". A label read copies printed numbers and the code does the maths, so more thinking only added wait. Meal photos and descriptions keep the Settings effort. Julian did not choose fast mode (`speed: "fast"`, about twice the price). None of this was timed against the live service, because the key is on the phone. If label reads start to misread numbers, remove the `'low'` argument in `analyseLabelImage` first.
 
 ## Averages must window on dates, not on entries
 
@@ -193,4 +204,4 @@ localStorage, about 5 MB. Photo meals carry a 384px copy at JPEG 0.8 (~25 KB), t
 
 ## Pre-ship checklist
 
-Before every ship: bump `BUILD_VERSION`, build (the parse and em dash checks are enforced by `build.js`), then push. Confirm the new string in Settings, Diagnostics on the phone.
+Before every ship: bump `BUILD_VERSION`, build (`build.js` enforces the parse, em dash and undefined-name checks), then push. The undefined-name check is there because a removed component shipped on 2026-12-29, and + failed on a phone with no API key. Confirm the new string in Settings, Diagnostics on the phone.
