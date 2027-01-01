@@ -41,6 +41,19 @@ if (!bv) throw new Error('BUILD_VERSION not found in macro.html');
 if (/<\/script/i.test(compiled)) throw new Error('compiled code contains </script');
 new Function(compiled); // throws if not parseable
 
+// Every name the app uses must be defined. A component that a refactor removed
+// still parses, and only crashes the screen that uses it: on 2026-12-29 the API
+// key prompt shipped missing that way. Add a new browser API here when it is real.
+const BROWSER = new Set(('arguments AbortSignal Blob File FileReader Image ImageCapture MessageChannel React ReactDOM ResizeObserver TextDecoder TextEncoder URL ' +
+  'alert atob caches clearInterval clearTimeout console createImageBitmap crypto document fetch indexedDB localStorage navigator performance setInterval setTimeout window').split(' '));
+const builtIn = new Set(require('vm').runInNewContext('Object.getOwnPropertyNames(globalThis)'));
+babel.traverse(babel.parseSync(compiled, { sourceType: 'script', configFile: false, babelrc: false }), {
+  Program(p) {
+    const lost = Object.keys(p.scope.globals).filter(n => !BROWSER.has(n) && !builtIn.has(n));
+    if (lost.length) throw new Error('used but not defined: ' + lost.join(', '));
+  }
+});
+
 // 2. Remove the three unpkg <script src> tags
 html = html.replace(/\s*<script crossorigin src="https:\/\/unpkg\.com\/react@[^"]*"><\/script>/, '');
 html = html.replace(/\s*<script crossorigin src="https:\/\/unpkg\.com\/react-dom@[^"]*"><\/script>/, '');
