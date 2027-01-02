@@ -5,7 +5,7 @@
 Build and maintain Macro, Julian's personal food and macro tracker app.
 
 ## Decisions
-- **2027-01-02, Photo, Describe and Saved are on the main screen, and the + button is removed.** Julian's call, because these taps are so frequent. Each button goes straight to its action.
+- **2027-01-02, Photo, Describe and Saved are on the main screen, and the + button is removed.** Julian's call, because these taps are so frequent. Each button goes straight to its action. Photo and Describe are orange. Saved is green (Julian asked for a different colour, and Claude chose the green).
 - **2027-01-02, Describe opens the keyboard with the same tap.** Julian's call. Photo, Describe and Saved are the same size.
 - **2027-01-01, one Photo button, and it opens the camera immediately.** Julian's call. The app detects a label or food. A saved photo is a button on the camera page, because Julian seldom uses one.
 - **2026-12-29, the app fits both screens of the Galaxy Z Fold 8.** Julian's call. The outer screen shows the buttons with little scroll. The inner screen uses its width: panels side by side and the menu on the left.

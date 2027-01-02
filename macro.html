@@ -1836,7 +1836,7 @@ ${packs.join('\n')}
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2027-01-02c-one-tap-add';
+    const BUILD_VERSION = '2027-01-02d-button-colours';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -6825,7 +6825,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           {L.dock > 0 && (
             <div style={{ maxWidth: 600, margin: '0 auto', boxSizing: 'border-box', height: DOCK, padding: '8px 12px 2px', display: 'flex', gap: 8 }}>
               {ADD_WAYS.map(a => (
-                <button key={a.v} onClick={() => onAdd(a.v)} style={{ ...addBtn, ...(a.v === 'photo' ? addMain : {}), ...(L.w < 380 ? { gap: 5, fontSize: 14, padding: 0 } : {}) }}>
+                <button key={a.v} onClick={() => onAdd(a.v)} style={{ ...addBtn, ...(a.v === 'saved' ? addSaved : {}), ...(L.w < 380 ? { gap: 5, fontSize: 14, padding: 0 } : {}) }}>
                   <a.Icon size={L.w < 380 ? 16 : 19} sw={1.9}/><span>{a.l}</span>
                 </button>
               ))}
@@ -6836,7 +6836,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             : { maxWidth: 600, margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-around', padding: '5px 6px' }}>
             {L.rail && ADD_WAYS.map(a => (
               <button key={a.v} onClick={() => onAdd(a.v)} aria-label={a.l} style={{
-                ...addBtn, ...(a.v === 'photo' ? addMain : {}), flex: '0 0 auto', width: 64, height: L.roomy ? 56 : 38, padding: 0, gap: 3, flexDirection: 'column', fontSize: 12, borderRadius: 12
+                ...addBtn, ...(a.v === 'saved' ? addSaved : {}), flex: '0 0 auto', width: 64, height: L.roomy ? 56 : 38, padding: 0, gap: 3, flexDirection: 'column', fontSize: 12, borderRadius: 12
               }}><a.Icon size={20} sw={1.9}/>{L.roomy && <span>{a.l}</span>}</button>
             ))}
             {L.rail && <div style={{ width: 40, borderTop: `1px solid ${C.line}`, margin: L.roomy ? '6px 0' : 0 }}/>}
@@ -7046,8 +7046,8 @@ Return ONLY a JSON object (no markdown, no preamble):
     const secondaryBtn = { width: '100%', padding: '12px 18px', borderRadius: 10, background: 'transparent', color: C.ink, fontSize: 14, fontWeight: 500, border: `1px solid ${C.line}`, fontFamily: fonts.body, marginTop: 4 };
     const iconBtnStyle = { width: 34, height: 34, borderRadius: 17, background: C.bg, border: `1px solid ${C.line}`, color: C.inkMuted, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0 };
     // The three ways to add food, all the same size (Julian, 2027-01-02).
-    const addBtn = { flex: '1 1 0', minWidth: 0, height: 48, padding: '0 8px', borderRadius: 14, boxSizing: 'border-box', whiteSpace: 'nowrap', background: C.surface, color: C.ink, border: `1px solid ${C.line}`, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 15, fontWeight: 500, fontFamily: fonts.body };
-    const addMain = { background: C.accent, color: C.surface, border: `1px solid ${C.accent}` };
+    const addBtn = { flex: '1 1 0', minWidth: 0, height: 48, padding: '0 8px', borderRadius: 14, boxSizing: 'border-box', whiteSpace: 'nowrap', background: C.accent, color: C.surface, border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 15, fontWeight: 500, fontFamily: fonts.body };
+    const addSaved = { background: C.green };
     const loadingBox = { display: 'flex', alignItems: 'center', gap: 10, padding: 16, borderRadius: 10, background: C.surface, color: C.inkMuted, fontSize: 14, border: `1px solid ${C.line}` };
     const errBox = { display: 'flex', alignItems: 'center', gap: 10, padding: 14, borderRadius: 10, background: '#FDECE6', color: C.red, fontSize: 14, border: `1px solid #F5C7B7` };
 
