@@ -1819,7 +1819,7 @@ ${packs.join('\n')}
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2027-01-01a-one-photo';
+    const BUILD_VERSION = '2027-01-02a-describe-keyboard';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -2903,6 +2903,26 @@ ${packs.join('\n')}
     const IconPencil = (p) => (<svg {...SvgBase(p)}><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>);
 
     // ====================== SHEET ======================
+    // The part of the screen that the keyboard leaves free, or null when it is
+    // closed. Chrome on Android lays the keyboard over the page, so anything
+    // fixed to the bottom is hidden behind it unless it moves up by this much.
+    function useKeyboardGap() {
+      const [gap, setGap] = useState(null);
+      useEffect(() => {
+        const v = window.visualViewport; if (!v) return;
+        const f = () => {
+          const below = window.innerHeight - v.height - v.offsetTop;
+          // Under 120 px is the address bar. A zoomed page also has a small viewport.
+          const open = window.innerHeight - v.height > 120 && Math.abs(v.scale - 1) < 0.05;
+          const next = open ? { top: Math.round(v.offsetTop), bottom: Math.max(0, Math.round(below)) } : null;
+          setGap(cur => (cur && next && cur.top === next.top && cur.bottom === next.bottom) ? cur : next);
+        };
+        f(); v.addEventListener('resize', f); v.addEventListener('scroll', f);
+        return () => { v.removeEventListener('resize', f); v.removeEventListener('scroll', f); };
+      }, []);
+      return gap;
+    }
+
     // The one shell for Add food and Edit entry. Narrow: slides up from the
     // bottom. Wide: docks on the right, so the day's figures stay in view. The
     // title row and the footer stay put while the middle scrolls. `date` sits in
@@ -2910,9 +2930,17 @@ ${packs.join('\n')}
     function Sheet({ title, brief, date, onDate, actions, onClose, onScrim, footer, children }) {
       const L = useLayout();
       const slim = (L.split ? L.panel : L.w) < 380;
+      const kb = useKeyboardGap();
+      const body = useRef(null);
+      // The sheet just got shorter: keep the box being typed in on show.
+      useEffect(() => {
+        const a = document.activeElement;
+        if (kb && a && body.current && body.current.contains(a)) a.scrollIntoView({ block: 'nearest' });
+      }, [!!kb]);
       return (
         <div onClick={onScrim} style={{
-          position: 'fixed', inset: 0, zIndex: 50, display: 'flex',
+          position: 'fixed', inset: 0, zIndex: 50, display: 'flex', boxSizing: 'border-box',
+          paddingTop: kb ? kb.top : 0, paddingBottom: kb ? kb.bottom : 0,
           background: L.split ? 'rgba(27,24,21,0.14)' : 'rgba(27,24,21,0.4)',
           alignItems: L.split ? 'stretch' : 'flex-end', justifyContent: L.split ? 'flex-end' : 'center'
         }}>
@@ -2923,7 +2951,7 @@ ${packs.join('\n')}
               paddingTop: 'env(safe-area-inset-top, 0px)', borderRadius: '20px 0 0 20px',
               boxShadow: '-10px 0 36px rgba(27,24,21,0.18)', animation: 'slidein 0.25s ease-out'
             } : {
-              width: '100%', maxWidth: 600, maxHeight: '94vh', borderRadius: '20px 20px 0 0', animation: 'slideup 0.3s ease-out'
+              width: '100%', maxWidth: 600, maxHeight: kb ? '100%' : '94vh', borderRadius: '20px 20px 0 0', animation: 'slideup 0.3s ease-out'
             })
           }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: slim ? 6 : 8, padding: '14px 18px 10px' }}>
@@ -2937,12 +2965,12 @@ ${packs.join('\n')}
               {actions}
               <button onClick={onClose} aria-label="Close" style={{ ...iconBtnStyle, width: 36, height: 36, flexShrink: 0 }}><IconX size={18}/></button>
             </div>
-            <div style={{
-              flex: 1, minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain',
-              padding: '0 18px', paddingBottom: footer ? 6 : 'calc(20px + env(safe-area-inset-bottom, 0px))'
+            <div ref={body} style={{
+              flex: 1, minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain', scrollPaddingBottom: 12,
+              padding: '0 18px', paddingBottom: kb ? 0 : footer ? 6 : 'calc(20px + env(safe-area-inset-bottom, 0px))'
             }}>{children}</div>
             {footer && (
-              <div style={{ borderTop: `1px solid ${C.line}`, padding: '10px 18px', paddingBottom: 'calc(12px + env(safe-area-inset-bottom, 0px))' }}>{footer}</div>
+              <div style={{ borderTop: `1px solid ${C.line}`, padding: '10px 18px', paddingBottom: kb ? 10 : 'calc(12px + env(safe-area-inset-bottom, 0px))' }}>{footer}</div>
             )}
           </div>
         </div>
@@ -2953,6 +2981,15 @@ ${packs.join('\n')}
     function AddSheet({ onClose, onSave, onQuick, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite, initialFile, initialDate }) {
       const [tab, setTab] = useState('photo');
       const [camera, setCamera] = useState(false);
+      // Describe puts the cursor in the box, so typing starts with no second tap.
+      // Android opens the keyboard only for a focus inside the tap itself, so the
+      // box is drawn at once (flushSync), not focused later from an effect.
+      const describeBox = useRef(null);
+      const pick = (v) => {
+        const to = tab === v ? 'photo' : v;
+        ReactDOM.flushSync(() => { setOpened(null); setTab(to); });
+        if (to === 'manual' && describeBox.current) describeBox.current.focus();
+      };
       const [logDate, setLogDate] = useState(initialDate || todayStr());
       const wrappedSave = (entry) => onSave({ ...entry, date: logDate });
       // While a photo is being analysed or an estimate is waiting to be saved,
@@ -2981,12 +3018,12 @@ ${packs.join('\n')}
                 hides while a photo is in hand, which leaves its height to the result. */}
             {!(tab === 'photo' && hold) && (
               <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-                <button onClick={() => { setOpened(null); setTab('photo'); if (apiKey) setCamera(true); }} style={cameraBtn}>
-                  <IconCamera size={22} sw={2}/><span>Photo</span>
+                <button onClick={() => { setOpened(null); setTab('photo'); if (apiKey) setCamera(true); }} style={{ ...addBtn, background: C.accent, color: C.surface, border: `1px solid ${C.accent}` }}>
+                  <IconCamera size={20} sw={2}/><span>Photo</span>
                 </button>
                 {[{v:'manual',l:'Describe'},{v:'saved',l:'Saved'}].map(o => (
-                  <button key={o.v} aria-pressed={tab === o.v} onClick={() => { setOpened(null); setTab(tab === o.v ? 'photo' : o.v); }}
-                    style={{ ...libraryBtn, ...(tab === o.v ? { background: C.ink, color: C.bg, border: `1px solid ${C.ink}` } : {}) }}>{o.l}</button>
+                  <button key={o.v} aria-pressed={tab === o.v} onClick={() => pick(o.v)}
+                    style={{ ...addBtn, ...(tab === o.v ? { background: C.ink, color: C.bg, border: `1px solid ${C.ink}` } : {}) }}>{o.l}</button>
                 ))}
               </div>
             )}
@@ -2996,7 +3033,7 @@ ${packs.join('\n')}
                 onLog={(item, n) => onQuick(item, n, logDate)}
                 onOpen={(item) => { setOpened(item); setTab('saved'); }}/>
             )}
-            {tab === 'manual' && <ManualTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} onHold={setHold}/>}
+            {tab === 'manual' && <ManualTab boxRef={describeBox} onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} onHold={setHold}/>}
             {tab === 'saved' && <SavedTab key={opened ? 'opened' : 'list'} initialItem={opened} onLog={(item, n) => onQuick(item, n, logDate)} onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} favourites={favourites} logs={logs} onRemoveFavourite={onRemoveFavourite} onUpsertFavourite={onUpsertFavourite}/>}
         </Sheet>
       );
@@ -4637,7 +4674,7 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function ManualTab({ onSave, apiKey, onSetApiKey, onHold }) {
+    function ManualTab({ boxRef, onSave, apiKey, onSetApiKey, onHold }) {
       const [description, setDescription] = useState('');
       const [loading, setLoading] = useState(false);
       const [err, setErr] = useState(null);
@@ -4711,20 +4748,23 @@ Return ONLY a JSON object (no markdown, no preamble):
           {!result ? (
             <div>
               <Field label="What did you eat?">
-                <textarea value={description} onChange={(e) => setDescription(e.target.value)}
+                <textarea ref={boxRef} value={description} onChange={(e) => setDescription(e.target.value)} aria-label="What did you eat?"
                   placeholder='e.g. "large banana", "200g cooked rice", "large charcoal chicken with chips"'
                   rows="3"
                   style={{
                     width: '100%', padding: '12px 14px', borderRadius: 8,
                     border: `1px solid ${C.line}`, background: C.surface,
                     fontSize: 15, color: C.ink, outline: 'none', boxSizing: 'border-box',
-                    resize: 'vertical', fontFamily: fonts.body, lineHeight: 1.4
+                    resize: 'vertical', fontFamily: fonts.body, lineHeight: 1.4, scrollMarginBottom: 72
                   }}/>
               </Field>
-              <button onClick={() => estimate()} disabled={!description.trim() || loading}
-                style={{ ...primaryBtn, opacity: (description.trim() && !loading) ? 1 : 0.4 }}>
-                {loading ? 'Estimating...' : 'Estimate macros'}
-              </button>
+              {/* Stays just above the keyboard while the box scrolls behind it. */}
+              <div style={{ position: 'sticky', bottom: 0, zIndex: 2, background: C.bg, padding: '2px 0 8px', marginTop: -2, marginBottom: -8 }}>
+                <button onClick={() => estimate()} disabled={!description.trim() || loading}
+                  style={{ ...primaryBtn, marginTop: 0, opacity: (description.trim() && !loading) ? 1 : 0.4 }}>
+                  {loading ? 'Estimating...' : 'Estimate macros'}
+                </button>
+              </div>
               {loading && (
                 <AiStatus label="Estimating" style={{ marginTop: 12 }}/>
               )}
@@ -6987,8 +7027,8 @@ Return ONLY a JSON object (no markdown, no preamble):
     const primaryBtn = { width: '100%', padding: '14px 18px', border: 'none', borderRadius: 10, background: C.ink, color: C.bg, fontSize: 15, fontWeight: 500, fontFamily: fonts.body, marginTop: 4 };
     const secondaryBtn = { width: '100%', padding: '12px 18px', borderRadius: 10, background: 'transparent', color: C.ink, fontSize: 14, fontWeight: 500, border: `1px solid ${C.line}`, fontFamily: fonts.body, marginTop: 4 };
     const iconBtnStyle = { width: 34, height: 34, borderRadius: 17, background: C.bg, border: `1px solid ${C.line}`, color: C.inkMuted, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0 };
-    const cameraBtn = { flex: 1.5, minWidth: 0, minHeight: 64, padding: '10px 12px', whiteSpace: 'nowrap', borderRadius: 14, background: C.accent, color: C.surface, border: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, fontSize: 17, fontWeight: 500, fontFamily: fonts.body, boxShadow: '0 4px 14px rgba(200,90,48,0.3)' };
-    const libraryBtn = { flex: 1, minWidth: 0, padding: '10px 8px', borderRadius: 14, whiteSpace: 'nowrap', background: C.surface, color: C.ink, border: `1px solid ${C.line}`, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 14, fontWeight: 500, fontFamily: fonts.body };
+    // The three ways to add food, all the same size (Julian, 2027-01-02).
+    const addBtn = { flex: '1 1 0', minWidth: 0, height: 56, padding: '0 8px', borderRadius: 14, boxSizing: 'border-box', whiteSpace: 'nowrap', background: C.surface, color: C.ink, border: `1px solid ${C.line}`, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 15, fontWeight: 500, fontFamily: fonts.body };
     const loadingBox = { display: 'flex', alignItems: 'center', gap: 10, padding: 16, borderRadius: 10, background: C.surface, color: C.inkMuted, fontSize: 14, border: `1px solid ${C.line}` };
     const errBox = { display: 'flex', alignItems: 'center', gap: 10, padding: 14, borderRadius: 10, background: '#FDECE6', color: C.red, fontSize: 14, border: `1px solid #F5C7B7` };
 
