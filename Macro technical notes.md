@@ -191,6 +191,7 @@ localStorage, about 5 MB. Photo meals carry a 384px copy at JPEG 0.8 (~25 KB), t
 ## Decisions that look wrong but are not
 
 - **Label energy.** The model only transcribes raw kJ and kcal. The code does the kJ to kcal conversion. This is deliberate, because the model gets the arithmetic wrong. Do not have the model output kcal directly.
+- **A "less than" value on a label is a reading.** `labelNum` takes the printed limit ("< 0.1g" is 0.1) and reads "nil" as 0. The app warns only when no column gives a number.
 - **Portion maths** prefers the printed per-serving values over per-100g, to stop rounding drift. When the per-100g values of a saved item are edited, the editor also recalculates the per-serving values. If it did not, the old values would win.
 - **All log writes read `logsRef`, not `logs`.** An AI recalculation can finish after its sheet closes. A write from the `logs` of an old render deletes the entries added since then.
 - **Write to storage first, then set the state.** A full store throws. If the state changes first, the change looks saved and is not.
