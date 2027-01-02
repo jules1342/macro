@@ -5,6 +5,7 @@
 Build and maintain Macro, Julian's personal food and macro tracker app.
 
 ## Decisions
+- **2027-01-02, Describe opens the keyboard with the same tap.** Julian's call. Photo, Describe and Saved are the same size.
 - **2027-01-01, one Photo button, and it opens the camera immediately.** Julian's call. The app detects a label or food. A saved photo is a button on the camera page, because Julian seldom uses one.
 - **2026-12-29, the app fits both screens of the Galaxy Z Fold 8.** Julian's call. The outer screen shows the buttons with little scroll. The inner screen uses its width: panels side by side and the menu on the left.
 - **2026-10-01, Drive sync goes through an Apps Script relay and runs automatically.** Julian's call, over patching the in-app sign-in. The GIS token lasts an hour, cannot refresh without a tap, and was lost on every restart, so sync was manual and kept asking for sign-in. The relay (`drive-relay/Code.gs`) runs in his Google account, so the phone holds no token. One relay and one link serve Macro and Receipts. A new, never-synced phone does not auto-push until he restores or syncs by hand. The OAuth client in Google Cloud is now unused and can be deleted.

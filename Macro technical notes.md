@@ -47,6 +47,8 @@ Julian uses a Galaxy Z Fold 8 (2026-12-29). The outer screen is about 416 x 600 
 - The layout changes only when the **width** changes. The keyboard changes the height, and a height rule changed the layout while Julian typed.
 - The two layouts use **one component tree**. Only styles change. Do not return a different tree for each width: React then discards the typed text, the open sheet and the photo that is waiting for an estimate when Julian folds the phone.
 - `Sheet` is the one shell for Add food and Edit. It slides up on a narrow screen. On a wide screen it docks on the right, so the day's totals stay in view. Its save button stays in view at the bottom.
+- The keyboard covers the bottom of the page on Android. `useKeyboardGap` in `Sheet` measures the free part of the screen, and the sheet moves into it. Thus the save button stays above the keyboard.
+- Describe focuses its box inside the tap (`flushSync`, then `focus()`). Android does not open the keyboard for a focus that comes later, for example from an effect or a timer.
 - `usePicks` holds the open day in History and the open section in Settings. A narrow screen opens the item below its row. A wide screen shows the last pick beside the list.
 - The JSON import input is at the root of Settings, not in the Backup section. If a fold removes it while the file picker is open, the import is lost.
 - Charts draw at their real width (`useBoxWidth`). Do not stretch the `viewBox`: the labels become too large on the inner screen.
