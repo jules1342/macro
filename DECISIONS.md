@@ -5,6 +5,7 @@
 Build and maintain Macro, Julian's personal food and macro tracker app.
 
 ## Decisions
+- **2027-01-02, Photo, Describe and Saved are on the main screen, and the + button is removed.** Julian's call, because these taps are so frequent. Each button goes straight to its action.
 - **2027-01-02, Describe opens the keyboard with the same tap.** Julian's call. Photo, Describe and Saved are the same size.
 - **2027-01-01, one Photo button, and it opens the camera immediately.** Julian's call. The app detects a label or food. A saved photo is a button on the camera page, because Julian seldom uses one.
 - **2026-12-29, the app fits both screens of the Galaxy Z Fold 8.** Julian's call. The outer screen shows the buttons with little scroll. The inner screen uses its width: panels side by side and the menu on the left.
@@ -12,7 +13,7 @@ Build and maintain Macro, Julian's personal food and macro tracker app.
 - **2026-10-31, staying signed in to Google from the phone is not possible without a server.** Julian asked again for a plain login that stays signed in. A browser-only app gets a one-hour Drive token with no refresh token, and renewing it needs a tap. The relay is the server that holds the long-lived access, so the relay setup stays the answer. Settings now shows the setup steps and a link to the script when no relay is linked.
 - **2026-12-24, a photo can finish without the sheet.** Julian approved it. The app logs the estimate with a mark to check it, so that a missed check does not lose the meal.
 - **2026-12-24, estimates learn from corrections.** Julian approved it. A wrong correction can repeat, so each one is visible in Settings and can be deleted.
-- **2026-12-24, usual meals show in the + sheet and log in one tap.** Julian approved it. They stay out of Today: he tried a favourites block there and rejected it, because a log always starts from +.
+- **2026-12-24, usual meals log in one tap.** Julian approved it. They are the first list in Saved. They stay out of Today: he tried a favourites block there and rejected it.
 - **2026-12-24, photos live in IndexedDB, not in localStorage.** Julian approved it. Photos filled the 5 MB that Macro shares with Receipts and Heavy.
 - **2026-12-24, the service worker clears only `macro-` caches.** Julian approved it. This replaces his earlier call not to change Macro for Heavy, because Receipts lost its offline copy too.
 - **2026-12-24, Opus 5.6 is the default and Sonnet 5.6 is the other choice.** Julian's call, under the rule for the most recent models. The price is reported as the same as 5.5. There is no evidence yet that 5.6 reads meal photos better. Anthropic requires 30-day data retention for Opus 5.6. If estimates get worse, revert this commit. Effort stays medium: accuracy over speed for meal photos (Julian, 2026-11-01). The token caps are 12000 for vision and 10000 for text, so that medium thinking cannot cut the JSON.
@@ -38,7 +39,7 @@ Build and maintain Macro, Julian's personal food and macro tracker app.
 - **2026-09-06, the model breaks a plate into items and gives an everyday measure.** Julian's ask. Each item carries its own grams, macros and a measure you can picture (a palm, a fist, a cup). Top-level totals must equal the sum of the items, and the prompt says to add them explicitly.
 - **2026-09-06, the save button sits above the result card, not below it.** So an estimate can be accepted without scrolling past the editable fields.
 - **2026-09-06, Today can step back through days.** Arrows on the header, a Today chip when looking back, and + logs to the day shown. Never forward past today.
-- **2026-09-06, saved meals live only under +, not on Today.** Julian tried a favourites block on Today and removed it the same day: adding always starts from +, so the block was a duplicate. The Saved tab is two sub-tabs, Favourites and Recent.
+- **2026-09-06, saved meals live only in Saved, not in a block on Today.** Julian tried a favourites block on Today and removed it the same day, because it was a duplicate.
 - **2026-09-06, the Weight tab is Trends.** It holds weight, calories, protein and a maintenance-over-time chart. Each TDEE dot is a 21-day trailing window whose endpoints are the 7-day average weight, not a single weigh-in, and the line is a 14-day average of the dots. Julian's call: averaging the endpoints is what removes the noise, so the window can be short enough to show change within a month. The headline TDEE windows use the same averaged endpoints so the two agree. The five-window breakdown is collapsed by default. The range selector has a 1Y option and stays pinned to the top while scrolling, so it can be changed from any chart.
 - **2026-09-06, History is grouped by month,** current month open, so a long history is a few sections rather than every day mounted at once. It has two sub-tabs, Macros and Weight: the weigh-in log moved here from Trends, because it is a record, not a trend.
 - **2026-09-06, photo meals keep a 256px thumbnail,** about 10 KB, so History and Edit can show what was eaten. If storage fills, the day is saved again without its images and the user is told, rather than the entry vanishing.

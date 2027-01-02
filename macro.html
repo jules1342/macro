@@ -117,6 +117,7 @@
     // Only a change of width counts: the keyboard changes the height, and the
     // layout must not flip while the user types.
     const RAIL = 76;
+    const DOCK = 58; // the row of add buttons above the tab bar, on Today
     const LayoutCtx = React.createContext(null);
     const useLayout = () => React.useContext(LayoutCtx);
     function measureLayout() {
@@ -140,7 +141,7 @@
     // Bars that float above the page: clear of the tab bar, or beside the rail.
     const floatPos = (L, side) => ({
       position: 'fixed', left: (L.rail ? RAIL : 0) + side, right: side,
-      bottom: `calc(${L.rail ? 18 : 84}px + env(safe-area-inset-bottom, 0px))`
+      bottom: `calc(${L.rail ? 18 : 70 + L.dock}px + env(safe-area-inset-bottom, 0px))`
     });
     // Which rows of a list are open. The newest pick is the one shown beside the
     // list on a wide screen, so it is also the open row after a fold.
@@ -1835,7 +1836,7 @@ ${packs.join('\n')}
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2027-01-02b-less-than';
+    const BUILD_VERSION = '2027-01-02c-one-tap-add';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -2153,7 +2154,16 @@ ${packs.join('\n')}
     function App() {
       const L = useMeasuredLayout();
       const [view, setView] = useState('today');
-      const [addOpen, setAddOpen] = useState(false);
+      const [addOpen, setAddOpen] = useState(null); // 'photo' | 'manual' | 'saved'
+      // One tap from the main screen to the camera, the keyboard or the saved meals
+      // (Julian, 2027-01-02). Describe puts the cursor in its box: Android opens the
+      // keyboard only for a focus inside the tap itself, so the sheet is drawn at
+      // once (flushSync), and the box is not focused later from an effect.
+      const describeBox = useRef(null);
+      const openAdd = (how) => {
+        ReactDOM.flushSync(() => setAddOpen(how));
+        if (how === 'manual' && describeBox.current) describeBox.current.focus({ preventScroll: true });
+      };
       const [addInitialFile, setAddInitialFile] = useState(null);
       const [pendingPhotoRecovery, setPendingPhotoRecovery] = useState(null);
       const recoveryFileRef = useRef(null);
@@ -2444,12 +2454,13 @@ ${packs.join('\n')}
         }} />;
       }
 
+      const dock = view === 'today' && !L.rail ? DOCK : 0;
       return (
-        <LayoutCtx.Provider value={L}>
+        <LayoutCtx.Provider value={{ ...L, dock }}>
         <div style={{
           minHeight: '100vh', color: C.ink, fontFamily: fonts.body,
           paddingLeft: `calc(${L.rail ? RAIL : 0}px + env(safe-area-inset-left, 0px))`, paddingRight: 'env(safe-area-inset-right, 0px)',
-          paddingBottom: L.rail ? 24 : 'calc(84px + env(safe-area-inset-bottom, 0px))'
+          paddingBottom: L.rail ? 24 : `calc(${74 + dock}px + env(safe-area-inset-bottom, 0px))`
         }} className="safe-top">
           <ErrorBanner/>
           <div className="view" key={view} style={{ maxWidth: L.split ? 1180 : 600, margin: '0 auto', padding: '14px 18px 0' }}>
@@ -2495,7 +2506,7 @@ ${packs.join('\n')}
             )}
           </div>
 
-          <TabBar view={view} setView={setView} onAdd={() => setAddOpen(true)} />
+          <TabBar view={view} setView={setView} onAdd={openAdd} />
           <UpdateBar/>
 
           {pendingPhotoRecovery && (
@@ -2518,7 +2529,7 @@ ${packs.join('\n')}
               const f = e.target.files?.[0];
               if (!f) return;
               setAddInitialFile(f);
-              setAddOpen(true);
+              setAddOpen('photo');
               e.target.value = '';
             }}/>
 
@@ -2528,14 +2539,16 @@ ${packs.join('\n')}
           )}
           {addOpen && (
             <AddSheet
+              how={addOpen}
+              boxRef={describeBox}
               apiKey={apiKey}
               favourites={favourites}
               logs={logs}
               initialFile={addInitialFile}
               initialDate={view === 'today' ? viewDate : today}
-              onClose={() => { setAddOpen(false); setAddInitialFile(null); }}
-              onSave={(entry) => { addEntry(entry); setAddOpen(false); setAddInitialFile(null); }}
-              onQuick={(item, n, date) => { quickAdd(item, n, date); setAddOpen(false); setAddInitialFile(null); }}
+              onClose={() => { setAddOpen(null); setAddInitialFile(null); }}
+              onSave={(entry) => { addEntry(entry); setAddOpen(null); setAddInitialFile(null); }}
+              onQuick={(item, n, date) => { quickAdd(item, n, date); setAddOpen(null); setAddInitialFile(null); }}
               onSetApiKey={(k) => saveApiKey(k)}
               onRemoveFavourite={(id) => saveFavourites(favourites.filter(f => f.id !== id))}
               onUpsertFavourite={upsertFavourite}
@@ -2694,7 +2707,7 @@ ${packs.join('\n')}
             <PendingPhotos date={date}/>
             {log.length === 0 ? (
               <div style={{ ...cardStyle, textAlign: 'center', color: C.inkMuted, padding: '32px 20px' }}>
-                Nothing logged yet. Tap <b style={{color: C.ink}}>+</b> to add.
+                Nothing logged yet.
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
@@ -2916,6 +2929,7 @@ ${packs.join('\n')}
       );
     }
 
+    const IconBookmark = (p) => (<svg {...SvgBase(p)}><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>);
     const IconPencil = (p) => (<svg {...SvgBase(p)}><path d="M12 20h9"/><path d="M16.5 3.5a2.121 2.121 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>);
 
     // ====================== SHEET ======================
@@ -2994,25 +3008,19 @@ ${packs.join('\n')}
     }
 
     // ====================== ADD SHEET ======================
-    function AddSheet({ onClose, onSave, onQuick, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite, initialFile, initialDate }) {
-      const [tab, setTab] = useState('photo');
-      const [camera, setCamera] = useState(false);
-      // Describe puts the cursor in the box, so typing starts with no second tap.
-      // Android opens the keyboard only for a focus inside the tap itself, so the
-      // box is drawn at once (flushSync), not focused later from an effect.
-      const describeBox = useRef(null);
-      const pick = (v) => {
-        const to = tab === v ? 'photo' : v;
-        ReactDOM.flushSync(() => { setOpened(null); setTab(to); });
-        if (to === 'manual' && describeBox.current) describeBox.current.focus();
-      };
+    // One of the three ways to add, opened straight from the main screen. There is
+    // no menu here: to change, close it and tap another button.
+    function AddSheet({ how, boxRef, onClose, onSave, onQuick, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite, initialFile, initialDate }) {
+      const [camera, setCamera] = useState(how === 'photo' && !!apiKey && !initialFile);
+      // The key was missing and has just been typed in: carry on to the camera.
+      const hadKey = useRef(!!apiKey);
+      useEffect(() => { if (how === 'photo' && apiKey && !hadKey.current) { hadKey.current = true; setCamera(true); } }, [apiKey]);
       const [logDate, setLogDate] = useState(initialDate || todayStr());
       const wrappedSave = (entry) => onSave({ ...entry, date: logDate });
       // While a photo is being analysed or an estimate is waiting to be saved,
       // a stray tap on the dimmed background must not throw it away. The X
       // still closes the sheet.
       const [hold, setHold] = useState(false);
-      const [opened, setOpened] = useState(null); // a usual meal opened for editing
       // Open the connection to the AI service while the camera is still being
       // aimed, so the request does not pay for the handshake.
       useEffect(() => {
@@ -3023,39 +3031,21 @@ ${packs.join('\n')}
         return () => { try { l.remove(); } catch (_) {} };
       }, []);
 
+      const title = { photo: 'Add food', manual: 'Describe', saved: 'Saved' }[how];
       return (
-        <Sheet title={logDate === todayStr() ? 'Add food' : 'Add to'} brief="Add" date={logDate} onDate={setLogDate}
+        <Sheet title={title} brief={title} date={logDate} onDate={setLogDate}
           onClose={onClose} onScrim={() => { if (!hold) onClose(); }}
           actions={logDate !== todayStr() && (
             <button onClick={() => setLogDate(todayStr())} style={{ background: 'transparent', border: 'none', color: C.accent, fontSize: 13, padding: '8px 2px', fontWeight: 600 }}>Today</button>
           )}>
-            {/* Photo is an action, not a tab: it opens the camera at once. The other
-                two switch what shows below, and a second tap goes back. The row
-                hides while a photo is in hand, which leaves its height to the result. */}
-            {!(tab === 'photo' && hold) && (
-              <div style={{ display: 'flex', gap: 8, marginBottom: 12 }}>
-                <button onClick={() => { setOpened(null); setTab('photo'); if (apiKey) setCamera(true); }} style={{ ...addBtn, background: C.accent, color: C.surface, border: `1px solid ${C.accent}` }}>
-                  <IconCamera size={20} sw={2}/><span>Photo</span>
-                </button>
-                {[{v:'manual',l:'Describe'},{v:'saved',l:'Saved'}].map(o => (
-                  <button key={o.v} aria-pressed={tab === o.v} onClick={() => pick(o.v)}
-                    style={{ ...addBtn, ...(tab === o.v ? { background: C.ink, color: C.bg, border: `1px solid ${C.ink}` } : {}) }}>{o.l}</button>
-                ))}
-              </div>
-            )}
-            {tab === 'photo' && <PhotoTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} camera={camera} setCamera={setCamera} onHold={setHold} logDate={logDate} onClose={onClose}/>}
-            {tab === 'photo' && !hold && (
-              <UsualMeals logs={logs} favourites={favourites}
-                onLog={(item, n) => onQuick(item, n, logDate)}
-                onOpen={(item) => { setOpened(item); setTab('saved'); }}/>
-            )}
-            {tab === 'manual' && <ManualTab boxRef={describeBox} onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} onHold={setHold}/>}
-            {tab === 'saved' && <SavedTab key={opened ? 'opened' : 'list'} initialItem={opened} onLog={(item, n) => onQuick(item, n, logDate)} onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} favourites={favourites} logs={logs} onRemoveFavourite={onRemoveFavourite} onUpsertFavourite={onUpsertFavourite}/>}
+            {how === 'photo' && <PhotoTab onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} initialFile={initialFile} camera={camera} setCamera={setCamera} onHold={setHold} logDate={logDate} onClose={onClose}/>}
+            {how === 'manual' && <ManualTab boxRef={boxRef} onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} onHold={setHold}/>}
+            {how === 'saved' && <SavedTab onLog={(item, n) => onQuick(item, n, logDate)} onSave={wrappedSave} apiKey={apiKey} onSetApiKey={onSetApiKey} favourites={favourites} logs={logs} onRemoveFavourite={onRemoveFavourite} onUpsertFavourite={onUpsertFavourite}/>}
         </Sheet>
       );
     }
 
-    // The meals most likely to be logged right now, under the Photo button.
+    // The meals most likely to be logged right now, first in Saved.
     // One tap logs a portion. The search looks through every meal ever logged.
     function UsualMeals({ logs, favourites, onLog, onOpen }) {
       const [q, setQ] = useState('');
@@ -3063,11 +3053,10 @@ ${packs.join('\n')}
       const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean);
       const shown = words.length
         ? ranked.filter(m => words.every(w => mealKey(m.item).includes(w))).slice(0, 25)
-        : ranked.slice(0, 6);
+        : ranked.slice(0, 8);
       if (!ranked.length) return null;
       return (
-        <div style={{ marginTop: 16 }}>
-          <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 6, fontWeight: 500 }}>Or log a usual meal</div>
+        <div>
           <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search all your meals"
             style={{
               width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, background: C.surface,
@@ -3108,11 +3097,11 @@ ${packs.join('\n')}
       );
     }
 
-    function SavedTab({ onSave, onLog, initialItem, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite }) {
-      const [selected, setSelected] = useState(initialItem || null);
-      // Favourites and Recent as two sub-tabs, so switching between them is a
-      // tap rather than a scroll past the whole other list.
-      const [sub, setSub] = useState(favourites.length ? 'fav' : 'recent');
+    function SavedTab({ onSave, onLog, apiKey, onSetApiKey, favourites, logs, onRemoveFavourite, onUpsertFavourite }) {
+      const [selected, setSelected] = useState(null);
+      // Usual comes first: the likely meals for this time of day, with a search of
+      // everything. Favourites and Recent are a tap away, not a scroll.
+      const [sub, setSub] = useState('usual');
 
       // Build recent unique items from logs (last 60 days, dedupe by name)
       const recent = useMemo(() => {
@@ -3185,7 +3174,7 @@ ${packs.join('\n')}
       return (
         <div>
           <div style={{ display: 'flex', background: C.surface, padding: 4, borderRadius: 10, border: `1px solid ${C.line}`, marginBottom: 12 }}>
-            {[{ v: 'fav', l: `★ Favourites${favourites.length ? ` (${favourites.length})` : ''}` }, { v: 'recent', l: `Recent${recent.length ? ` (${recent.length})` : ''}` }].map(o => (
+            {[{ v: 'usual', l: 'Usual' }, { v: 'fav', l: `Favourites${favourites.length ? ` (${favourites.length})` : ''}` }, { v: 'recent', l: `Recent${recent.length ? ` (${recent.length})` : ''}` }].map(o => (
               <button key={o.v} onClick={() => setSub(o.v)} style={{
                 flex: 1, border: 'none', padding: '9px 8px', borderRadius: 7,
                 background: sub === o.v ? C.ink : 'transparent',
@@ -3194,7 +3183,9 @@ ${packs.join('\n')}
               }}>{o.l}</button>
             ))}
           </div>
-          {list.length === 0 ? (
+          {sub === 'usual' ? (
+            <UsualMeals logs={logs} favourites={favourites} onLog={onLog} onOpen={setSelected}/>
+          ) : list.length === 0 ? (
             <div style={{ ...cardStyle, textAlign: 'center', color: C.inkSoft, fontSize: 13, padding: '24px 20px' }}>
               {sub === 'fav' ? 'No favourites yet. Tap the star on a logged item to add one.' : 'Nothing logged in the last 60 days.'}
             </div>
@@ -4138,7 +4129,8 @@ Return ONLY a JSON object (no markdown, no preamble):
         } catch (e) { setErr(cameraErrMsg(e)); setBusy(false); }
       };
 
-      return (
+      // On the body, not in the sheet: the sheet slides in, and would take it along.
+      return ReactDOM.createPortal(
         <div style={{ position: 'fixed', inset: 0, background: '#000', zIndex: 9999, display: 'flex', flexDirection: L.rail ? 'row' : 'column' }}>
           {err ? (
             <div style={{ flex: 1, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', color: '#fff', padding: 24, textAlign: 'center', gap: 16 }}>
@@ -4191,7 +4183,8 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             </>
           )}
-        </div>
+        </div>,
+        document.body
       );
     }
 
@@ -4468,18 +4461,14 @@ Return ONLY a JSON object (no markdown, no preamble):
             <InAppCamera
               onCapture={(f) => { setCamera(false); handle(f); }}
               onSaved={() => { beaconPhotoStart({ source: 'photo-file' }); fileRef.current?.click(); }}
-              onCancel={() => { beaconPhotoEnd(); setCamera(false); }}
+              onCancel={() => { beaconPhotoEnd(); if (preview) setCamera(false); else onClose(); }}
             />
           )}
           {/* The camera stays open behind the picker, so backing out of the picker returns to it. */}
           <input ref={fileRef} type="file" accept="image/*"
             onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) { setCamera(false); handle(f); } }} style={{ display: 'none' }}/>
 
-          {!preview ? (
-            <div style={{ fontSize: 12, color: C.inkMuted, lineHeight: 1.45 }}>
-              Photograph the food or its nutrition label. Macro works out which it is.
-            </div>
-          ) : (
+          {preview && (
             <div>
               <ZoomablePreview src={preview} maxHeight={(result || label) ? 120 : 240} corner={wrong && (
                 <button onClick={(e) => { e.stopPropagation(); read(visionData, wrong.to); }} style={{
@@ -6807,6 +6796,13 @@ Return ONLY a JSON object (no markdown, no preamble):
     // ====================== TAB BAR ======================
     // Along the bottom on a narrow screen. On a wide one it is a rail down the
     // left side, because an unfolded phone is wide but short.
+    // The three ways to log food, one tap each and always in view. Narrow: a row
+    // above the tabs, on Today. Wide: at the top of the menu, on every screen.
+    const ADD_WAYS = [
+      { v: 'photo', l: 'Photo', Icon: IconCamera },
+      { v: 'manual', l: 'Describe', Icon: IconPencil },
+      { v: 'saved', l: 'Saved', Icon: IconBookmark },
+    ];
     function TabBar({ view, setView, onAdd }) {
       const L = useLayout();
       const tabs = [
@@ -6826,19 +6822,25 @@ Return ONLY a JSON object (no markdown, no preamble):
             paddingLeft: 'env(safe-area-inset-left, 0px)', paddingTop: 'env(safe-area-inset-top, 0px)', paddingBottom: 'env(safe-area-inset-bottom, 0px)'
           } : { right: 0, borderTop: `1px solid ${C.line}`, paddingBottom: 'env(safe-area-inset-bottom, 0px)' })
         }}>
+          {L.dock > 0 && (
+            <div style={{ maxWidth: 600, margin: '0 auto', boxSizing: 'border-box', height: DOCK, padding: '8px 12px 2px', display: 'flex', gap: 8 }}>
+              {ADD_WAYS.map(a => (
+                <button key={a.v} onClick={() => onAdd(a.v)} style={{ ...addBtn, ...(a.v === 'photo' ? addMain : {}), ...(L.w < 380 ? { gap: 5, fontSize: 14, padding: 0 } : {}) }}>
+                  <a.Icon size={L.w < 380 ? 16 : 19} sw={1.9}/><span>{a.l}</span>
+                </button>
+              ))}
+            </div>
+          )}
           <div style={L.rail
-            ? { height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: 10 }
+            ? { height: '100%', display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', gap: L.roomy ? 8 : 4 }
             : { maxWidth: 600, margin: '0 auto', display: 'flex', alignItems: 'center', justifyContent: 'space-around', padding: '5px 6px' }}>
-            {tabs.slice(0, 2).map(tab)}
-            <button onClick={onAdd} aria-label="Add food" style={{
-              width: 56, height: 56, borderRadius: 28, background: C.accent, flexShrink: 0,
-              border: 'none', color: C.surface, order: L.rail ? -1 : 0,
-              display: 'flex', alignItems: 'center', justifyContent: 'center',
-              boxShadow: '0 6px 18px rgba(200,90,48,0.35)', margin: L.rail ? '0 0 10px' : '-22px 0 0'
-            }}>
-              <IconPlus size={26} sw={2.2}/>
-            </button>
-            {tabs.slice(2).map(tab)}
+            {L.rail && ADD_WAYS.map(a => (
+              <button key={a.v} onClick={() => onAdd(a.v)} aria-label={a.l} style={{
+                ...addBtn, ...(a.v === 'photo' ? addMain : {}), flex: '0 0 auto', width: 64, height: L.roomy ? 56 : 38, padding: 0, gap: 3, flexDirection: 'column', fontSize: 12, borderRadius: 12
+              }}><a.Icon size={20} sw={1.9}/>{L.roomy && <span>{a.l}</span>}</button>
+            ))}
+            {L.rail && <div style={{ width: 40, borderTop: `1px solid ${C.line}`, margin: L.roomy ? '6px 0' : 0 }}/>}
+            {tabs.map(tab)}
           </div>
         </nav>
       );
@@ -7044,7 +7046,8 @@ Return ONLY a JSON object (no markdown, no preamble):
     const secondaryBtn = { width: '100%', padding: '12px 18px', borderRadius: 10, background: 'transparent', color: C.ink, fontSize: 14, fontWeight: 500, border: `1px solid ${C.line}`, fontFamily: fonts.body, marginTop: 4 };
     const iconBtnStyle = { width: 34, height: 34, borderRadius: 17, background: C.bg, border: `1px solid ${C.line}`, color: C.inkMuted, display: 'flex', alignItems: 'center', justifyContent: 'center', padding: 0 };
     // The three ways to add food, all the same size (Julian, 2027-01-02).
-    const addBtn = { flex: '1 1 0', minWidth: 0, height: 56, padding: '0 8px', borderRadius: 14, boxSizing: 'border-box', whiteSpace: 'nowrap', background: C.surface, color: C.ink, border: `1px solid ${C.line}`, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 15, fontWeight: 500, fontFamily: fonts.body };
+    const addBtn = { flex: '1 1 0', minWidth: 0, height: 48, padding: '0 8px', borderRadius: 14, boxSizing: 'border-box', whiteSpace: 'nowrap', background: C.surface, color: C.ink, border: `1px solid ${C.line}`, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8, fontSize: 15, fontWeight: 500, fontFamily: fonts.body };
+    const addMain = { background: C.accent, color: C.surface, border: `1px solid ${C.accent}` };
     const loadingBox = { display: 'flex', alignItems: 'center', gap: 10, padding: 16, borderRadius: 10, background: C.surface, color: C.inkMuted, fontSize: 14, border: `1px solid ${C.line}` };
     const errBox = { display: 'flex', alignItems: 'center', gap: 10, padding: 14, borderRadius: 10, background: '#FDECE6', color: C.red, fontSize: 14, border: `1px solid #F5C7B7` };
 
