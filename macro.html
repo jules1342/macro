@@ -56,6 +56,12 @@
     input, select, textarea { font-family: inherit; }
     .num { font-family: var(--display); font-variant-numeric: tabular-nums; font-feature-settings: 'tnum'; }
     .display { font-family: var(--display); letter-spacing: -0.02em; }
+    /* The bar at the bottom of a sheet. A step in progress covers the usual buttons. */
+    .sheetfoot { border-top: 1px solid var(--line); padding: 10px 18px calc(12px + env(safe-area-inset-bottom, 0px)); max-height: 75%; overflow-y: auto; flex-shrink: 0; }
+    .sheetfoot.kb { padding-top: 8px; padding-bottom: 8px; }
+    .sheetfoot:empty { border: 0; padding-top: 0; }
+    .sheetfoot.kb:empty { padding: 0; }
+    .sheetfoot:has(> .step) > .base, .sheetfoot > .step:has(~ .step) { display: none; }
     ::-webkit-scrollbar { width: 6px; height: 6px; }
     ::-webkit-scrollbar-thumb { background: var(--line); border-radius: 3px; }
     @keyframes fadein { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
@@ -1836,7 +1842,7 @@ ${packs.join('\n')}
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2027-01-02d-button-colours';
+    const BUILD_VERSION = '2027-01-02e-keep-in-view';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -2153,6 +2159,7 @@ ${packs.join('\n')}
     // ====================== APP ======================
     function App() {
       const L = useMeasuredLayout();
+      useKeepInView();
       const [view, setView] = useState('today');
       const [addOpen, setAddOpen] = useState(null); // 'photo' | 'manual' | 'saved'
       // One tap from the main screen to the camera, the keyboard or the saved meals
@@ -2460,7 +2467,7 @@ ${packs.join('\n')}
         <div style={{
           minHeight: '100vh', color: C.ink, fontFamily: fonts.body,
           paddingLeft: `calc(${L.rail ? RAIL : 0}px + env(safe-area-inset-left, 0px))`, paddingRight: 'env(safe-area-inset-right, 0px)',
-          paddingBottom: L.rail ? 24 : `calc(${74 + dock}px + env(safe-area-inset-bottom, 0px))`
+          paddingBottom: L.rail ? 'calc(24px + var(--kb, 0px))' : `calc(${74 + dock}px + env(safe-area-inset-bottom, 0px) + var(--kb, 0px))`
         }} className="safe-top">
           <ErrorBanner/>
           <div className="view" key={view} style={{ maxWidth: L.split ? 1180 : 600, margin: '0 auto', padding: '14px 18px 0' }}>
@@ -2953,20 +2960,109 @@ ${packs.join('\n')}
       return gap;
     }
 
+    // With the keyboard open there is room for about one step: a box and what
+    // belongs to it. Mark that group with data-step, and it is scrolled into the
+    // free part of the screen when its box gets the cursor. --kb is the height the
+    // keyboard covers, for anything on a page that must stay above it.
+    function useKeepInView() {
+      useEffect(() => {
+        const v = window.visualViewport; if (!v) return;
+        let timer = null;
+        const place = () => {
+          const a = document.activeElement;
+          if (window.innerHeight - v.height <= 120 || !a || !/^(INPUT|TEXTAREA)$/.test(a.tagName) || a.type === 'date') return;
+          const sc = a.closest('[data-scroll]');
+          const box = sc ? sc.getBoundingClientRect() : { top: v.offsetTop + 8, bottom: v.offsetTop + v.height - 8 };
+          // A StickySave bar covers the bottom of its own form.
+          const bar = !sc && [...document.querySelectorAll('[data-bar]')].find(x => x.parentElement.contains(a));
+          const low = box.bottom - (bar ? bar.offsetHeight : 0);
+          const show = (el) => {
+            const q = el.getBoundingClientRect();
+            const d = q.height > low - box.top || q.top < box.top ? q.top - box.top : Math.max(0, q.bottom - low);
+            if (Math.abs(d) >= 1) { if (sc) sc.scrollTop += d; else window.scrollBy(0, d); }
+          };
+          const step = a.closest('[data-step]');
+          if (step) show(step);
+          const field = a.closest('[data-box]') || a;
+          if (field.getBoundingClientRect().height < low - box.top) show(field);
+        };
+        // A moment later, when the sheet has taken its new size.
+        const soon = () => { clearTimeout(timer); timer = setTimeout(place, 60); };
+        const size = () => {
+          const open = window.innerHeight - v.height > 120 && Math.abs(v.scale - 1) < 0.05;
+          document.documentElement.style.setProperty('--kb', (open ? Math.max(0, Math.round(window.innerHeight - v.height - v.offsetTop)) : 0) + 'px');
+        };
+        const resized = () => { size(); soon(); };
+        size(); v.addEventListener('resize', resized); v.addEventListener('scroll', size); document.addEventListener('focusin', soon);
+        return () => { clearTimeout(timer); v.removeEventListener('resize', resized); v.removeEventListener('scroll', size); document.removeEventListener('focusin', soon); };
+      }, []);
+    }
+
+    // Puts buttons in the bar at the bottom of the open sheet, which is always in
+    // view. `step` is for a box with its own button (a comment, a new weight):
+    // while it is in use its button takes the bar, so Save cannot be tapped by
+    // mistake and leave the typing behind.
+    const SheetFootNode = React.createContext(null);
+    function SheetFoot({ step, children }) {
+      const node = React.useContext(SheetFootNode);
+      return node ? ReactDOM.createPortal(<div className={step ? 'step' : 'base'}>{children}</div>, node) : null;
+    }
+    function StepFoot({ label, onGo, ready, busy, onCancel, err }) {
+      return (
+        <SheetFoot step>
+          {err && <div style={{ ...errBox, padding: 10, marginBottom: 8 }}><IconAlert size={15}/><span>{err}</span></div>}
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button onClick={onCancel} disabled={busy} style={{ ...secondaryBtn, marginTop: 0, width: 'auto', padding: '12px 16px' }}>Cancel</button>
+            <button onClick={onGo} disabled={!ready || busy} style={{ ...primaryBtn, marginTop: 0, flex: 1, width: 'auto', background: C.accent, opacity: ready && !busy ? 1 : 0.4, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+              {busy && <IconLoader size={15}/>}{label}
+            </button>
+          </div>
+        </SheetFoot>
+      );
+    }
+
+    // A box for a correction, with Claude's questions right above it, so that they
+    // can be read while they are answered.
+    function CommentBox({ title, questions, value, onChange, placeholder, rows = 2, boxRef, onFocus, onBlur, children }) {
+      const asks = questions && questions.length > 0;
+      return (
+        <div data-step="" style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 12, marginTop: 10, marginBottom: 12 }}>
+          {asks && (
+            <div style={{ background: '#FFF6E6', border: '1px solid #E8D08C', borderRadius: 8, padding: '8px 10px', marginBottom: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 2 }}><IconHelp size={14}/><b style={{ fontSize: 13 }}>Claude wants to know</b></div>
+              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 14, color: C.ink, lineHeight: 1.4 }}>{questions.map((q, i) => <li key={i}>{q}</li>)}</ul>
+            </div>
+          )}
+          <div style={{ fontSize: 13, fontWeight: 500, color: C.ink, marginBottom: 6 }}>{title}</div>
+          <textarea ref={boxRef} value={value} onChange={(e) => onChange(e.target.value)} onFocus={onFocus} onBlur={onBlur} aria-label={title}
+            placeholder={placeholder} rows={rows}
+            style={{
+              display: 'block', width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, background: C.bg,
+              fontSize: 14, color: C.ink, outline: 'none', boxSizing: 'border-box', resize: 'vertical', fontFamily: fonts.body, lineHeight: 1.4
+            }}/>
+          {children}
+        </div>
+      );
+    }
+
+    // The save button of a long form on a page. It stays in view above the tabs, or
+    // above the keyboard, while the form scrolls.
+    function StickySave({ nav, children }) {
+      const L = useLayout();
+      return (
+        <div data-bar="" style={{ position: 'sticky', zIndex: 3, background: C.surface, padding: '8px 0', bottom: `max(var(--kb, 0px), ${nav && !L.rail ? 'calc(58px + env(safe-area-inset-bottom, 0px))' : '0px'})` }}>{children}</div>
+      );
+    }
+
     // The one shell for Add food and Edit entry. Narrow: slides up from the
     // bottom. Wide: docks on the right, so the day's figures stay in view. The
-    // title row and the footer stay put while the middle scrolls. `date` sits in
-    // the title row to save a line.
-    function Sheet({ title, brief, date, onDate, actions, onClose, onScrim, footer, children }) {
+    // title row and the bar at the bottom stay put while the middle scrolls. Fill
+    // the bar with SheetFoot. `date` sits in the title row to save a line.
+    function Sheet({ title, brief, date, onDate, actions, onClose, onScrim, children }) {
       const L = useLayout();
       const slim = (L.split ? L.panel : L.w) < 380;
       const kb = useKeyboardGap();
-      const body = useRef(null);
-      // The sheet just got shorter: keep the box being typed in on show.
-      useEffect(() => {
-        const a = document.activeElement;
-        if (kb && a && body.current && body.current.contains(a)) a.scrollIntoView({ block: 'nearest' });
-      }, [!!kb]);
+      const [foot, setFoot] = useState(null);
       return (
         <div onClick={onScrim} style={{
           position: 'fixed', inset: 0, zIndex: 50, display: 'flex', boxSizing: 'border-box',
@@ -2984,7 +3080,7 @@ ${packs.join('\n')}
               width: '100%', maxWidth: 600, maxHeight: kb ? '100%' : '94vh', borderRadius: '20px 20px 0 0', animation: 'slideup 0.3s ease-out'
             })
           }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: slim ? 6 : 8, padding: '14px 18px 10px' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: slim ? 6 : 8, padding: kb ? '8px 18px 6px' : '14px 18px 10px' }}>
               <h2 className="display" style={{ margin: 0, fontSize: 23, fontWeight: 500, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis', minWidth: 0 }}>{slim && brief ? brief : title}</h2>
               <input type="date" value={date} onChange={(e) => onDate(e.target.value)} aria-label="Date"
                 style={{
@@ -2995,13 +3091,10 @@ ${packs.join('\n')}
               {actions}
               <button onClick={onClose} aria-label="Close" style={{ ...iconBtnStyle, width: 36, height: 36, flexShrink: 0 }}><IconX size={18}/></button>
             </div>
-            <div ref={body} style={{
-              flex: 1, minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain', scrollPaddingBottom: 12,
-              padding: '0 18px', paddingBottom: kb ? 0 : footer ? 6 : 'calc(20px + env(safe-area-inset-bottom, 0px))'
-            }}>{children}</div>
-            {footer && (
-              <div style={{ borderTop: `1px solid ${C.line}`, padding: '10px 18px', paddingBottom: kb ? 10 : 'calc(12px + env(safe-area-inset-bottom, 0px))' }}>{footer}</div>
-            )}
+            <div data-scroll="" style={{
+              flex: '1 1 auto', minHeight: 0, overflowY: 'auto', overscrollBehavior: 'contain', padding: '0 18px 6px'
+            }}><SheetFootNode.Provider value={foot}>{children}</SheetFootNode.Provider></div>
+            <div ref={setFoot} data-scroll="" className={'sheetfoot' + (kb ? ' kb' : '')}/>
           </div>
         </div>
       );
@@ -3056,7 +3149,7 @@ ${packs.join('\n')}
         : ranked.slice(0, 8);
       if (!ranked.length) return null;
       return (
-        <div>
+        <div data-step="">
           <input type="search" value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search all your meals"
             style={{
               width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, background: C.surface,
@@ -3453,6 +3546,12 @@ ${packs.join('\n')}
                 )}
               </>
             }
+            notice={recalcErr === 'NO_KEY' ? <ApiKeyPrompt onSet={onSetApiKey}/> : recalcErr && (
+              <>
+                <div style={{ ...errBox, padding: 10 }}><IconAlert size={16}/><span>Recalc failed: {recalcErr}</span></div>
+                <button onClick={() => { setRecalcErr(null); onSave(entry); }} style={{ ...secondaryBtn, margin: '8px 0' }}>Save without recalculating</button>
+              </>
+            )}
             onSave={handleSave}
             saving={recalcing}
             saveLabel={recalcing ? 'Recalculating...' : (willRecalcOnSave ? 'Add to log & recalculate' : "Add to today's log")}
@@ -3479,22 +3578,6 @@ ${packs.join('\n')}
               {templateBtnLabel}
             </button>
           </div>
-
-          {recalcErr === 'NO_KEY' && (
-            <div style={{ marginTop: 10 }}><ApiKeyPrompt onSet={onSetApiKey}/></div>
-          )}
-          {recalcErr && recalcErr !== 'NO_KEY' && (
-            <>
-              <div style={{ ...errBox, marginTop: 10 }}>
-                <IconAlert size={16}/>
-                <span>Recalc failed: {recalcErr}</span>
-              </div>
-              <button onClick={() => { setRecalcErr(null); onSave(entry); }}
-                style={{ ...secondaryBtn, marginTop: 8 }}>
-                Save without recalculating
-              </button>
-            </>
-          )}
         </div>
       );
     }
@@ -3538,13 +3621,9 @@ ${packs.join('\n')}
       const hasPerServing = labelData?.per_serving?.calories != null && labelData?.serving_size_g;
       if (!hasPer100 && !hasPerServing) return null;
 
-      const apply = () => {
-        const patch = rescaleFromLabel(labelData, grams);
-        if (patch) {
-          onApply(patch);
-          setGrams('');
-        }
-      };
+      const [focused, setFocused] = useState(false);
+      const patch = rescaleFromLabel(labelData, grams);
+      const apply = () => { if (patch) { onApply(patch); setGrams(''); } };
 
       // Build the basis line, showing full P/C/F per 100g where available
       let basisLine;
@@ -3571,7 +3650,7 @@ ${packs.join('\n')}
       }
 
       return (
-        <div style={{ background: C.accentSoft, borderRadius: 10, padding: 14, marginBottom: 14 }}>
+        <div data-step="" style={{ background: C.accentSoft, borderRadius: 10, padding: 14, marginBottom: 14 }}>
           <div style={{ fontSize: 12, color: C.accent, textTransform: 'uppercase', letterSpacing: '0.06em', fontWeight: 600, marginBottom: 6 }}>
             Re-scale from reference
           </div>
@@ -3583,15 +3662,12 @@ ${packs.join('\n')}
               Current: {currentPortion}
             </div>
           )}
-          <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
-            <div style={{ flex: 1 }}>
-              <NumberInput value={grams} onChange={setGrams} suffix="g" small/>
-            </div>
-            <button onClick={apply} disabled={!grams}
-              style={{ ...primaryBtn, marginTop: 0, width: 'auto', padding: '10px 16px', background: C.accent, opacity: grams ? 1 : 0.4 }}>
-              Apply
-            </button>
+          <div onFocus={() => setFocused(true)} onBlur={() => setFocused(false)}>
+            <NumberInput value={grams} onChange={setGrams} suffix="g" small placeholder="New amount"/>
           </div>
+          {(focused || !!grams) && (
+            <StepFoot label={patch ? `Change to ${grams}g, ${patch.calories} kcal` : 'Change the amount'} ready={!!patch} onGo={apply} onCancel={() => setGrams('')}/>
+          )}
         </div>
       );
     }
@@ -3705,6 +3781,9 @@ Return ONLY a JSON object (no markdown, no preamble):
       const [commenting, setCommenting] = useState(false);
       const [commentErr, setCommentErr] = useState(null);
       const [commentNote, setCommentNote] = useState(null);
+      const [commentOn, setCommentOn] = useState(false); // the cursor is in the comment box
+      const commentBox = useRef(null);
+      const card = useRef(null);
       const said = useRef([]); // comments applied here, for the food memory
 
       const initialName = useRef(entry.name);
@@ -3712,6 +3791,7 @@ Return ONLY a JSON object (no markdown, no preamble):
 
       const applyComment = async () => {
         if (!comment.trim()) return;
+        let done = false;
         setCommenting(true); setCommentErr(null); setCommentNote(null);
         try {
           const candidate = { ...entry, ...updates };
@@ -3726,6 +3806,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             carbs: r.carbs,
             fat: r.fat,
           }));
+          done = true;
           // Keep these as the new baseline so saving doesn't trigger a second recalc
           initialName.current = r.name;
           initialPortion.current = r.portion;
@@ -3736,6 +3817,8 @@ Return ONLY a JSON object (no markdown, no preamble):
           logError('entry_comment', e, null);
           setCommentErr(classifyError(e).kind === 'no_key' ? 'NO_KEY' : errLine(e));
         } finally { setCommenting(false); }
+        // Show what it changed: close the keyboard and go back up to the figures.
+        if (done) { if (commentBox.current) commentBox.current.blur(); if (card.current) card.current.scrollIntoView({ block: 'nearest' }); }
       };
 
       // recalcMode: how text edits trigger a macros refresh
@@ -3811,9 +3894,8 @@ Return ONLY a JSON object (no markdown, no preamble):
             }} aria-label="Favourite">
               <span style={{ fontSize: 16, lineHeight: 1 }}>{isFav ? '★' : '☆'}</span>
             </button>
-          }
-          footer={
-            <>
+          }>
+            <SheetFoot>
               {recalcErr === 'NO_KEY' && <ApiKeyPrompt onSet={onSetApiKey}/>}
               {recalcErr && recalcErr !== 'NO_KEY' && (
                 <>
@@ -3839,8 +3921,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                   </>
                 )}
               </div>
-            </>
-          }>
+            </SheetFoot>
             {hasPhoto(entry) && <EntryPhoto item={entry} maxHeight={130}/>}
 
             {canRescale && (
@@ -3850,7 +3931,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                 currentPortion={updates.portion}/>
             )}
 
-            <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginBottom: 12 }}>
+            <div ref={card} style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginBottom: 12 }}>
               <input value={updates.name} aria-label="Name" onChange={(e) => setUpdates({...updates, name: e.target.value})}
                 style={{ background: 'transparent', border: 'none', width: '100%', fontFamily: fonts.display, fontSize: 22, fontWeight: 500, color: C.ink, outline: 'none', letterSpacing: '-0.02em' }}/>
               <textarea value={updates.portion} onChange={(e) => setUpdates({...updates, portion: e.target.value})}
@@ -3875,48 +3956,22 @@ Return ONLY a JSON object (no markdown, no preamble):
               <MacroFields v={updates} set={setUpdates}/>
             </div>
 
-            {entry.unchecked && entry.questions && entry.questions.length > 0 && (
-              <div style={{ background: '#FFF6E6', border: '1px solid #E8D08C', borderRadius: 12, padding: 14, marginBottom: 16 }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                  <IconHelp size={16}/><b style={{ fontSize: 13 }}>Claude wants to know</b>
-                </div>
-                <ul style={{ margin: 0, paddingLeft: 20, fontSize: 14, color: C.ink, lineHeight: 1.6 }}>
-                  {entry.questions.map((q, i) => <li key={i}>{q}</li>)}
-                </ul>
-                <div style={{ fontSize: 12, color: C.inkMuted, marginTop: 8 }}>Answer in the comment box below.</div>
-              </div>
-            )}
-
             {/* Adjust by comment: natural-language correction, AI recalculates */}
-            <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginBottom: 12 }}>
-              <div style={{ fontSize: 13, fontWeight: 500, color: C.ink, marginBottom: 8 }}>Adjust with a comment</div>
-              <textarea value={comment} onChange={(e) => setComment(e.target.value)}
-                placeholder='What should change? "Actually two servings", "no dressing"'
-                rows="2"
-                style={{
-                  width: '100%', padding: '10px 12px', borderRadius: 8,
-                  border: `1px solid ${C.line}`, background: C.bg,
-                  fontSize: 14, color: C.ink, outline: 'none', boxSizing: 'border-box',
-                  resize: 'vertical', fontFamily: fonts.body, lineHeight: 1.4
-                }}/>
-              <button onClick={applyComment} disabled={!comment.trim() || commenting}
-                style={{ ...primaryBtn, padding: '11px 18px', background: C.accent, marginTop: 8, opacity: (comment.trim() && !commenting) ? 1 : 0.4, display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
-                {commenting && <IconLoader size={15}/>}
-                {commenting ? 'Updating...' : 'Apply comment'}
-              </button>
+            <CommentBox title="Adjust with a comment" questions={entry.unchecked ? entry.questions : null} boxRef={commentBox}
+              value={comment} onChange={setComment} placeholder='What should change? "Actually two servings", "no dressing"'
+              onFocus={() => setCommentOn(true)} onBlur={() => setCommentOn(false)}>
               {commentNote && !commenting && (
                 <div style={{ fontSize: 12, color: C.green, marginTop: 8, display: 'flex', alignItems: 'center', gap: 6 }}>
                   <IconCheck size={13}/><span>{commentNote}</span>
                 </div>
               )}
-              {commentErr === 'NO_KEY' && (
-                <div style={{ marginTop: 10 }}><ApiKeyPrompt onSet={onSetApiKey}/></div>
-              )}
-              {commentErr && commentErr !== 'NO_KEY' && (
-                <div style={{ ...errBox, marginTop: 8 }}><IconAlert size={15}/><span>{commentErr}</span></div>
-              )}
-            </div>
-
+              {commentErr === 'NO_KEY' && <div style={{ marginTop: 10 }}><ApiKeyPrompt onSet={onSetApiKey}/></div>}
+            </CommentBox>
+            {(commentOn || commenting || !!comment.trim()) && (
+              <StepFoot label={commenting ? 'Updating...' : 'Apply comment'} busy={commenting} ready={!!comment.trim()} onGo={applyComment}
+                err={commentErr !== 'NO_KEY' && commentErr}
+                onCancel={() => { setComment(''); setCommentErr(null); if (commentBox.current) commentBox.current.blur(); }}/>
+            )}
         </Sheet>
       );
     }
@@ -3932,6 +3987,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           <div style={{ fontSize: 13, color: C.inkMuted, marginBottom: 12, lineHeight: 1.5 }}>
             Vision calls (food/label photos) use the Anthropic API. Get a key at <b style={{color: C.ink}}>console.anthropic.com</b>, then paste it here. Stored only on this device.
           </div>
+          <div data-step="">
           <input type="password" value={k} onChange={(e) => setK(e.target.value)}
             placeholder="sk-ant-..."
             style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, fontSize: 14, marginBottom: 10, background: C.surface, boxSizing: 'border-box' }}/>
@@ -3939,6 +3995,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             style={{ ...primaryBtn, background: C.accent, marginTop: 0, opacity: k ? 1 : 0.4 }}>
             Save key
           </button>
+          </div>
         </div>
       );
     }
@@ -4202,6 +4259,9 @@ Return ONLY a JSON object (no markdown, no preamble):
       // Food-mode state
       const [result, setResult] = useState(null);
       const [refineOpen, setRefineOpen] = useState(false);
+      const refineBox = useRef(null);
+      // The cursor goes in the box with the same tap, so the keyboard opens (see openAdd).
+      const openRefine = () => { ReactDOM.flushSync(() => setRefineOpen(true)); if (refineBox.current) refineBox.current.focus({ preventScroll: true }); };
       const [refineText, setRefineText] = useState('');
       const [corrections, setCorrections] = useState([]); // cumulative user corrections
       // Label-mode state
@@ -4485,12 +4545,12 @@ Return ONLY a JSON object (no markdown, no preamble):
               {loading && !result && !label && retake}
               {err === 'NO_KEY' ? (
                 <ApiKeyPrompt onSet={onSetApiKey}/>
-              ) : err && (
+              ) : err && !refineOpen && (
                 <div style={errBox}><IconAlert size={16}/><span>{err}</span></div>
               )}
               {err && !loading && !result && !label && (
                 <div>
-                  <button onClick={again} style={{ ...primaryBtn, marginTop: 10 }}>Try again</button>
+                  <SheetFoot><button onClick={again} style={{ ...primaryBtn, marginTop: 0 }}>Try again</button></SheetFoot>
                   {canLeave && err !== 'NO_KEY' && <button onClick={leave} style={{ ...secondaryBtn, marginTop: 10 }}>Keep the photo and estimate it later</button>}
                   {retake}
                 </div>
@@ -4500,9 +4560,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               {kind === 'label' && label && !loading && (
                 <div>
                   {computed ? (
-                    <div style={{ position: 'sticky', top: 0, zIndex: 2, background: C.bg, paddingBottom: 10 }}>
-                      <button onClick={saveLabel} style={{ ...primaryBtn, marginTop: 0 }}>Add to today</button>
-                    </div>
+                    <SheetFoot><button onClick={saveLabel} style={{ ...primaryBtn, marginTop: 0 }}>Add to today</button></SheetFoot>
                   ) : !(label.per_serving?.calories != null || label.per_100g?.calories != null) && (
                     <div style={{ ...errBox, marginBottom: 12 }}><IconAlert size={16}/><span>Could not read the energy figure on this label. Take the photo again, closer and flat to the panel.</span></div>
                   )}
@@ -4519,6 +4577,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                       ))}
                     </div>
                   )}
+                  <div data-step="">
                   {bySv ? (
                     <Field label="How many servings did you eat?">
                       <NumberInput value={servings} onChange={setServings} suffix={num(servings) === 1 ? 'serving' : 'servings'} step="0.5"/>
@@ -4540,11 +4599,6 @@ Return ONLY a JSON object (no markdown, no preamble):
                           }}>Whole pack ({label.servings_per_pack})</button>
                         )}
                       </div>
-                      {label.serving_size_g && num(servings) > 0 && (
-                        <div className="num" style={{ fontSize: 12, color: C.inkSoft, marginTop: 8 }}>
-                          = {Math.round(num(servings) * label.serving_size_g)}g
-                        </div>
-                      )}
                     </Field>
                   ) : (
                     <Field label="How many grams did you eat?">
@@ -4552,18 +4606,15 @@ Return ONLY a JSON object (no markdown, no preamble):
                     </Field>
                   )}
                   {computed && (
-                    <div style={{ background: C.accentSoft, borderRadius: 10, padding: 16, marginBottom: 16 }}>
-                      <div style={{ fontSize: 13, color: C.accent, fontWeight: 600, marginBottom: 6 }}>
-                        Your portion: {computed.basis}
+                    <div style={{ background: C.accentSoft, borderRadius: 10, padding: '10px 14px', marginBottom: 16, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+                      <div style={{ minWidth: 0 }}>
+                        <div style={{ fontSize: 13, color: C.accent, fontWeight: 600 }}>Your portion: {computed.basis}{bySv && label.serving_size_g ? ` (${Math.round(num(servings) * label.serving_size_g)}g)` : ''}</div>
+                        <div className="num" style={{ fontSize: 14, color: C.inkMuted, marginTop: 4 }}>P {computed.protein}g · C {computed.carbs}g · F {computed.fat}g</div>
                       </div>
-                      <div className="num display" style={{ fontSize: 34, fontWeight: 500 }}>
-                        {computed.calories} <span style={{ fontSize: 14, color: C.inkMuted }}>kcal</span>
-                      </div>
-                      <div className="num" style={{ fontSize: 14, color: C.inkMuted, marginTop: 6 }}>
-                        P {computed.protein}g · C {computed.carbs}g · F {computed.fat}g
-                      </div>
+                      <div className="num display" style={{ fontSize: 32, fontWeight: 500, whiteSpace: 'nowrap', lineHeight: 1.1 }}>{computed.calories} <span style={{ fontSize: 14, color: C.inkMuted }}>kcal</span></div>
                     </div>
                   )}
+                  </div>
                   {computed && unread.length > 0 && (
                     <div style={{ ...errBox, marginBottom: 12 }}>
                       <IconAlert size={16}/>
@@ -4617,57 +4668,29 @@ Return ONLY a JSON object (no markdown, no preamble):
                       </div>
                     </div>
                   )}
-                  {result.questions && result.questions.length > 0 && !refineOpen && (
-                    <div style={{
-                      background: '#FFF6E6', border: `1px solid #E8D08C`,
-                      borderRadius: 12, padding: 14, marginTop: 10
-                    }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                        <IconHelp size={16}/>
-                        <b style={{ fontSize: 13 }}>Claude wants to know</b>
-                      </div>
-                      <ul style={{ margin: 0, paddingLeft: 20, fontSize: 14, color: C.ink, lineHeight: 1.6 }}>
-                        {result.questions.map((q, i) => <li key={i}>{q}</li>)}
-                      </ul>
-                      <button onClick={() => setRefineOpen(true)}
-                        style={{ ...primaryBtn, marginTop: 12, background: C.accent }}>
-                        Answer & refine
-                      </button>
-                    </div>
-                  )}
-
                   {!refineOpen ? (
-                    (!result.questions || result.questions.length === 0) && (
-                      <button onClick={() => setRefineOpen(true)}
-                        style={{ ...secondaryBtn, marginTop: 10 }}>
-                        Add detail or correct estimate
-                      </button>
+                    result.questions && result.questions.length > 0 ? (
+                      <div style={{ background: '#FFF6E6', border: `1px solid #E8D08C`, borderRadius: 12, padding: 14, marginTop: 10 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                          <IconHelp size={16}/>
+                          <b style={{ fontSize: 13 }}>Claude wants to know</b>
+                        </div>
+                        <ul style={{ margin: 0, paddingLeft: 20, fontSize: 14, color: C.ink, lineHeight: 1.6 }}>
+                          {result.questions.map((q, i) => <li key={i}>{q}</li>)}
+                        </ul>
+                        <button onClick={openRefine} style={{ ...primaryBtn, marginTop: 12, background: C.accent }}>Answer & refine</button>
+                      </div>
+                    ) : (
+                      <button onClick={openRefine} style={{ ...secondaryBtn, marginTop: 10 }}>Add detail or correct estimate</button>
                     )
                   ) : (
-                    <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginTop: 10 }}>
-                      <div style={{ fontSize: 12, color: C.inkMuted, marginBottom: 8, fontWeight: 500 }}>
-                        {result.questions && result.questions.length > 0 ? 'Answer the questions above, or add other detail' : (corrections.length > 0 ? 'Add another correction (earlier ones are kept)' : 'Tell Claude what to adjust')}
-                      </div>
-                      <textarea value={refineText} onChange={(e) => setRefineText(e.target.value)}
-                        placeholder='One correction at a time, e.g. "the chicken is actually fish", then add "there is also rice on the plate"'
-                        rows="3"
-                        style={{
-                          width: '100%', padding: '10px 12px', borderRadius: 8,
-                          border: `1px solid ${C.line}`, background: C.bg,
-                          fontSize: 14, color: C.ink, outline: 'none', boxSizing: 'border-box',
-                          resize: 'vertical', fontFamily: fonts.body, lineHeight: 1.4
-                        }}/>
-                      <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                        <button onClick={refine} disabled={!refineText.trim()}
-                          style={{ ...primaryBtn, marginTop: 0, flex: 1, opacity: refineText.trim() ? 1 : 0.4 }}>
-                          Re-analyse
-                        </button>
-                        <button onClick={() => { setRefineOpen(false); setRefineText(''); }}
-                          style={{ ...secondaryBtn, marginTop: 0, width: 'auto', padding: '12px 18px' }}>
-                          Cancel
-                        </button>
-                      </div>
-                    </div>
+                    <CommentBox title={result.questions && result.questions.length > 0 ? 'Answer, or add other detail' : (corrections.length > 0 ? 'Add another correction (earlier ones are kept)' : 'Tell Claude what to adjust')}
+                      questions={result.questions} boxRef={refineBox} value={refineText} onChange={setRefineText}
+                      placeholder='One correction at a time, e.g. "the chicken is actually fish", then add "there is also rice on the plate"' rows={3}/>
+                  )}
+                  {refineOpen && (
+                    <StepFoot label="Re-analyse" ready={!!refineText.trim()} onGo={refine} err={err !== 'NO_KEY' && err}
+                      onCancel={() => { setRefineOpen(false); setRefineText(''); setErr(null); }}/>
                   )}
 
                   {retake}
@@ -4736,12 +4759,12 @@ Return ONLY a JSON object (no markdown, no preamble):
               <Field label="Carbs"><NumberInput value={m.carbs} onChange={(v) => setM({...m, carbs: v})} suffix="g" small/></Field>
               <Field label="Fat"><NumberInput value={m.fat} onChange={(v) => setM({...m, fat: v})} suffix="g" small/></Field>
             </div>
-            <button onClick={() => onSave({
+            <SheetFoot><button onClick={() => onSave({
               name: m.name, calories: num(m.calories), protein: num(m.protein),
               carbs: num(m.carbs), fat: num(m.fat), source: 'manual'
-            })} disabled={!valid} style={{ ...primaryBtn, opacity: valid ? 1 : 0.4, marginTop: 10 }}>
+            })} disabled={!valid} style={{ ...primaryBtn, opacity: valid ? 1 : 0.4, marginTop: 0 }}>
               Add to today
-            </button>
+            </button></SheetFoot>
           </div>
         );
       }
@@ -4760,16 +4783,15 @@ Return ONLY a JSON object (no markdown, no preamble):
                     width: '100%', padding: '12px 14px', borderRadius: 8,
                     border: `1px solid ${C.line}`, background: C.surface,
                     fontSize: 15, color: C.ink, outline: 'none', boxSizing: 'border-box',
-                    resize: 'vertical', fontFamily: fonts.body, lineHeight: 1.4, scrollMarginBottom: 72
+                    resize: 'vertical', fontFamily: fonts.body, lineHeight: 1.4
                   }}/>
               </Field>
-              {/* Stays just above the keyboard while the box scrolls behind it. */}
-              <div style={{ position: 'sticky', bottom: 0, zIndex: 2, background: C.bg, padding: '2px 0 8px', marginTop: -2, marginBottom: -8 }}>
+              <SheetFoot>
                 <button onClick={() => estimate()} disabled={!description.trim() || loading}
                   style={{ ...primaryBtn, marginTop: 0, opacity: (description.trim() && !loading) ? 1 : 0.4 }}>
                   {loading ? 'Estimating...' : 'Estimate macros'}
                 </button>
-              </div>
+              </SheetFoot>
               {loading && (
                 <AiStatus label="Estimating" style={{ marginTop: 12 }}/>
               )}
@@ -4785,7 +4807,7 @@ Return ONLY a JSON object (no markdown, no preamble):
           ) : (
             <DescribeResult
               result={result} setResult={setResult}
-              loading={loading} err={err}
+              loading={loading} err={err} onClearErr={() => setErr(null)}
               onSetApiKey={onSetApiKey}
               onSave={() => { if (firstRead.current) foodMemory.learn(firstRead.current, result, extras); onSave({...result, source: 'describe'}); }}
               onRefine={(extra) => estimate(extra)}
@@ -4796,8 +4818,11 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function DescribeResult({ result, setResult, loading, err, onSetApiKey, onSave, onRefine, onReset }) {
+    function DescribeResult({ result, setResult, loading, err, onClearErr, onSetApiKey, onSave, onRefine, onReset }) {
       const [refineOpen, setRefineOpen] = useState(false);
+      const refineBox = useRef(null);
+      // The cursor goes in the box with the same tap, so the keyboard opens (see openAdd).
+      const openRefine = () => { ReactDOM.flushSync(() => setRefineOpen(true)); if (refineBox.current) refineBox.current.focus({ preventScroll: true }); };
       const [refineText, setRefineText] = useState('');
 
       const handleRefine = async () => {
@@ -4827,61 +4852,33 @@ Return ONLY a JSON object (no markdown, no preamble):
           )}
           {err === 'NO_KEY' ? (
             <div style={{ marginTop: 10 }}><ApiKeyPrompt onSet={onSetApiKey}/></div>
-          ) : err && (
+          ) : err && !refineOpen && (
             <div style={{ ...errBox, marginTop: 10 }}><IconAlert size={16}/><span>{err}</span></div>
           )}
 
-          {result.questions && result.questions.length > 0 && !refineOpen && !loading && (
-            <div style={{
-              background: '#FFF6E6', border: `1px solid #E8D08C`,
-              borderRadius: 12, padding: 14, marginTop: 10
-            }}>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                <IconHelp size={16}/>
-                <b style={{ fontSize: 13 }}>Claude wants to know</b>
+          {!refineOpen ? !loading && (
+            result.questions && result.questions.length > 0 ? (
+              <div style={{ background: '#FFF6E6', border: `1px solid #E8D08C`, borderRadius: 12, padding: 14, marginTop: 10 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                  <IconHelp size={16}/>
+                  <b style={{ fontSize: 13 }}>Claude wants to know</b>
+                </div>
+                <ul style={{ margin: 0, paddingLeft: 20, fontSize: 14, color: C.ink, lineHeight: 1.6 }}>
+                  {result.questions.map((q, i) => <li key={i}>{q}</li>)}
+                </ul>
+                <button onClick={openRefine} style={{ ...primaryBtn, marginTop: 12, background: C.accent }}>Answer & refine</button>
               </div>
-              <ul style={{ margin: 0, paddingLeft: 20, fontSize: 14, color: C.ink, lineHeight: 1.6 }}>
-                {result.questions.map((q, i) => <li key={i}>{q}</li>)}
-              </ul>
-              <button onClick={() => setRefineOpen(true)}
-                style={{ ...primaryBtn, marginTop: 12, background: C.accent }}>
-                Answer & refine
-              </button>
-            </div>
-          )}
-
-          {!refineOpen ? (
-            (!result.questions || result.questions.length === 0) && !loading && (
-              <button onClick={() => setRefineOpen(true)}
-                style={{ ...secondaryBtn, marginTop: 10 }}>
-                Add detail or correct estimate
-              </button>
+            ) : (
+              <button onClick={openRefine} style={{ ...secondaryBtn, marginTop: 10 }}>Add detail or correct estimate</button>
             )
           ) : (
-            <div style={{ background: C.surface, border: `1px solid ${C.line}`, borderRadius: 12, padding: 14, marginTop: 10 }}>
-              <div style={{ fontSize: 12, color: C.inkMuted, marginBottom: 8, fontWeight: 500 }}>
-                {result.questions && result.questions.length > 0 ? 'Answer the questions or add other detail' : 'Tell Claude what to adjust'}
-              </div>
-              <textarea value={refineText} onChange={(e) => setRefineText(e.target.value)}
-                placeholder='e.g. "white rice", "with cream sauce", "actually 250g"'
-                rows="3"
-                style={{
-                  width: '100%', padding: '10px 12px', borderRadius: 8,
-                  border: `1px solid ${C.line}`, background: C.bg,
-                  fontSize: 14, color: C.ink, outline: 'none', boxSizing: 'border-box',
-                  resize: 'vertical', fontFamily: fonts.body, lineHeight: 1.4
-                }}/>
-              <div style={{ display: 'flex', gap: 8, marginTop: 10 }}>
-                <button onClick={handleRefine} disabled={!refineText.trim() || loading}
-                  style={{ ...primaryBtn, marginTop: 0, flex: 1, opacity: refineText.trim() ? 1 : 0.4 }}>
-                  Re-analyse
-                </button>
-                <button onClick={() => { setRefineOpen(false); setRefineText(''); }}
-                  style={{ ...secondaryBtn, marginTop: 0, width: 'auto', padding: '12px 18px' }}>
-                  Cancel
-                </button>
-              </div>
-            </div>
+            <CommentBox title={result.questions && result.questions.length > 0 ? 'Answer, or add other detail' : 'Tell Claude what to adjust'}
+              questions={result.questions} boxRef={refineBox} value={refineText} onChange={setRefineText}
+              placeholder='e.g. "white rice", "with cream sauce", "actually 250g"' rows={3}/>
+          )}
+          {refineOpen && (
+            <StepFoot label={loading ? 'Refining...' : 'Re-analyse'} busy={loading} ready={!!refineText.trim()} onGo={handleRefine} err={err !== 'NO_KEY' && err}
+              onCancel={() => { setRefineOpen(false); setRefineText(''); onClearErr(); }}/>
           )}
 
           <button onClick={onReset} style={{ ...secondaryBtn, marginTop: 10 }}>
@@ -4891,12 +4888,10 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function EditableResult({ result, setResult, meta, onSave, showPortion, saveLabel, saving }) {
-      // The save button sits ABOVE the card, so a result can be accepted
-      // without scrolling past the editable fields to find it, and it stays in
-      // view while the card scrolls.
+    function EditableResult({ result, setResult, meta, onSave, showPortion, saveLabel, saving, notice }) {
       const saveBtn = (
-        <div style={{ position: 'sticky', top: 0, zIndex: 2, background: C.bg, paddingBottom: 10 }}>
+        <SheetFoot>
+          {notice}
           <button onClick={onSave} disabled={saving} style={{
             ...primaryBtn, marginTop: 0, opacity: saving ? 0.6 : 1,
             display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 8
@@ -4904,7 +4899,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             {saving && <IconLoader size={16}/>}
             {saveLabel || 'Add to today'}
           </button>
-        </div>
+        </SheetFoot>
       );
       return (
         <div>
@@ -6436,14 +6431,14 @@ Return ONLY a JSON object (no markdown, no preamble):
               <Pills value={p.goal} onChange={(v) => setP({...p, goal: v})}
                 options={[{v:'cut',l:'Lose'},{v:'maintain',l:'Maintain'},{v:'lean_bulk',l:'Lean gain'},{v:'bulk',l:'Bulk'}]}/>
             </Field>
-            <button onClick={() => {
+            <StickySave nav><button onClick={() => {
               onProfile(p);
               // Targets applied from the weight trend stay, unless this save
               // changes something the calculator uses.
               const before = calcTargets(profile);
               const sameSums = ['calories', 'protein', 'carbs', 'fat'].every(k => before[k] === calc[k]);
               if (mode === 'calculated' && !(targets?.mode === 'adjusted' && sameSums)) onTargets({ ...calc, mode: 'calculated' });
-            }} style={primaryBtn}>Save profile</button>
+            }} style={{ ...primaryBtn, marginTop: 0 }}>Save profile</button></StickySave>
           </div>
         </>) },
         { id: 'targets', title: 'Daily targets', sum: targets ? `${targets.calories.toLocaleString()} kcal, ${targets.protein} g protein` : 'Not set', body: (<>
@@ -6493,7 +6488,7 @@ Return ONLY a JSON object (no markdown, no preamble):
               </div>
             )}
             {(!apiKey || keyVisible) && (
-              <div>
+              <div data-step="">
                 <input type="password" value={keyInput} onChange={(e) => setKeyInput(e.target.value)}
                   placeholder="sk-ant-..."
                   style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, fontSize: 14, marginBottom: 10, background: C.surface, fontFamily: 'monospace', boxSizing: 'border-box' }}/>
@@ -6549,6 +6544,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                 <div style={{ fontSize: 12, color: C.inkMuted, marginBottom: 10, lineHeight: 1.5 }}>
                   One-time setup, about 5 minutes on a computer: open <a href="https://script.google.com" target="_blank" rel="noopener" style={{ color: C.accent }}>script.google.com</a>, make a new project, paste in <a href="https://raw.githubusercontent.com/jules1342/macro/main/drive-relay/Code.gs" target="_blank" rel="noopener" style={{ color: C.accent }}>the relay script</a>, deploy it as a Web app (Execute as Me, access Anyone), run <b>setup</b>, then paste the link it logs here. After that you never sign in again.
                 </div>
+                <div data-step="">
                 <input value={relayInput} onChange={e => setRelayInput(e.target.value)}
                   placeholder="Paste the relay link (…/exec?k=…)" autoCapitalize="off" autoCorrect="off" spellCheck={false}
                   style={{ width: '100%', padding: '10px 12px', borderRadius: 8, border: `1px solid ${C.line}`, fontSize: 13, marginBottom: 10, background: C.surface, color: C.ink, fontFamily: 'monospace', boxSizing: 'border-box' }}/>
@@ -6562,6 +6558,7 @@ Return ONLY a JSON object (no markdown, no preamble):
                 </svg>
                   {driveBusy === 'connect' ? 'Linking...' : 'Link Google Drive'}
                 </button>
+                </div>
               </div>
             ) : (
               <div>
@@ -6647,7 +6644,8 @@ Return ONLY a JSON object (no markdown, no preamble):
             {/* Outside the section, so a fold while the file picker is open does not lose the choice. */}
             <input ref={importRef} type="file" accept="application/json"
               onChange={(e) => importData(e.target.files?.[0])} style={{ display: 'none' }}/>
-            <div style={{ ...cardStyle, padding: 0, overflow: 'hidden' }}>
+            {/* clip, not hidden: hidden would stop StickySave from sticking. */}
+            <div style={{ ...cardStyle, padding: 0, overflow: 'clip' }}>
               {sections.map((x, i) => {
                 const on = L.split ? x.id === chosen.id : picks.isOpen(x.id);
                 return (
@@ -6777,7 +6775,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             </div>
           )}
 
-          <button onClick={() => onTargets({...t, mode: 'manual'})} style={primaryBtn}>Save targets</button>
+          <StickySave nav><button onClick={() => onTargets({...t, mode: 'manual'})} style={{ ...primaryBtn, marginTop: 0 }}>Save targets</button></StickySave>
         </div>
       );
     }
@@ -6979,7 +6977,7 @@ Return ONLY a JSON object (no markdown, no preamble):
 
     function Field({ label, children }) {
       return (
-        <div style={{ marginBottom: 14 }}>
+        <div data-box="" style={{ marginBottom: 14 }}>
           <div style={{ fontSize: 13, color: C.inkMuted, fontWeight: 500, marginBottom: 6 }}>{label}</div>
           {children}
         </div>
@@ -7016,14 +7014,14 @@ Return ONLY a JSON object (no markdown, no preamble):
       );
     }
 
-    function NumberInput({ value, onChange, suffix, step = "1", small }) {
+    function NumberInput({ value, onChange, suffix, step = "1", small, placeholder }) {
       return (
         <div style={{
           display: 'flex', alignItems: 'center',
           border: `1px solid ${C.line}`, borderRadius: 8, background: C.surface,
           padding: small ? '8px 12px' : '12px 14px'
         }}>
-          <input type="number" inputMode="decimal" step={step} value={value}
+          <input type="number" inputMode="decimal" step={step} value={value} placeholder={placeholder}
             onChange={(e) => onChange(e.target.value === '' ? '' : parseFloat(e.target.value))}
             style={{ flex: 1, background: 'transparent', border: 'none', outline: 'none', fontFamily: fonts.num, fontSize: small ? 15 : 17, color: C.ink, width: '100%', fontVariantNumeric: 'tabular-nums' }}/>
           {suffix && <span style={{ fontSize: 13, color: C.inkSoft, marginLeft: 4 }}>{suffix}</span>}
