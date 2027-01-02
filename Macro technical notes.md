@@ -46,7 +46,11 @@ Julian uses a Galaxy Z Fold 8 (2026-12-29). The outer screen is about 416 x 600 
 - `measureLayout()` gives the layout. `split` starts at 600 px wide: two columns. `rail` puts the menu on the left. Components read the layout with `useLayout()`.
 - The layout changes only when the **width** changes. The keyboard changes the height, and a height rule changed the layout while Julian typed.
 - The two layouts use **one component tree**. Only styles change. Do not return a different tree for each width: React then discards the typed text, the open sheet and the photo that is waiting for an estimate when Julian folds the phone.
-- `Sheet` is the one shell for Describe, Saved, the photo result and Edit. It slides up on a narrow screen. On a wide screen it docks on the right, so the day's totals stay in view. Its save button stays in view at the bottom.
+- `Sheet` is the one shell for Describe, Saved, the photo result and Edit. It slides up on a narrow screen. On a wide screen it docks on the right, so the day's totals stay in view. The bar at the bottom is always in view.
+- **The bar at the bottom holds the button for the current step** (2027-01-02). Put the main button of a sheet in `SheetFoot`, not in the scrolling part. A box with its own button (a comment, a new amount, an answer) uses `StepFoot`. While that box is in use, its button replaces Save. Thus Save cannot be tapped by mistake and leave the typed text behind.
+- With the keyboard open on the outer screen, about 381 px stays free. Mark a box and what belongs to it with `data-step`. `useKeepInView` scrolls that group into the free part. Keep a group below about 250 px.
+- `StickySave` keeps the save button of a long form in Settings in view. It sets `data-bar`, so that the bar does not cover the active box. A parent with `overflow: hidden` stops it, so use `clip`.
+- `CommentBox` shows Claude's questions above the box that answers them.
 - The keyboard covers the bottom of the page on Android. `useKeyboardGap` in `Sheet` measures the free part of the screen, and the sheet moves into it. Thus the save button stays above the keyboard.
 - `TabBar` holds Photo, Describe and Saved (`ADD_WAYS`). There is no + button. On a narrow screen they are a row above the tabs, on Today only. On a wide screen they are at the top of the left menu, on every screen. `DOCK` is the height of the row. The page padding and the floating bars include it.
 - `InAppCamera` renders into `document.body`. If it renders inside the sheet, it slides up with the sheet.
