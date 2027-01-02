@@ -46,8 +46,10 @@ Julian uses a Galaxy Z Fold 8 (2026-12-29). The outer screen is about 416 x 600 
 - `measureLayout()` gives the layout. `split` starts at 600 px wide: two columns. `rail` puts the menu on the left. Components read the layout with `useLayout()`.
 - The layout changes only when the **width** changes. The keyboard changes the height, and a height rule changed the layout while Julian typed.
 - The two layouts use **one component tree**. Only styles change. Do not return a different tree for each width: React then discards the typed text, the open sheet and the photo that is waiting for an estimate when Julian folds the phone.
-- `Sheet` is the one shell for Add food and Edit. It slides up on a narrow screen. On a wide screen it docks on the right, so the day's totals stay in view. Its save button stays in view at the bottom.
+- `Sheet` is the one shell for Describe, Saved, the photo result and Edit. It slides up on a narrow screen. On a wide screen it docks on the right, so the day's totals stay in view. Its save button stays in view at the bottom.
 - The keyboard covers the bottom of the page on Android. `useKeyboardGap` in `Sheet` measures the free part of the screen, and the sheet moves into it. Thus the save button stays above the keyboard.
+- `TabBar` holds Photo, Describe and Saved (`ADD_WAYS`). There is no + button. On a narrow screen they are a row above the tabs, on Today only. On a wide screen they are at the top of the left menu, on every screen. `DOCK` is the height of the row. The page padding and the floating bars include it.
+- `InAppCamera` renders into `document.body`. If it renders inside the sheet, it slides up with the sheet.
 - Describe focuses its box inside the tap (`flushSync`, then `focus()`). Android does not open the keyboard for a focus that comes later, for example from an effect or a timer.
 - `usePicks` holds the open day in History and the open section in Settings. A narrow screen opens the item below its row. A wide screen shows the last pick beside the list.
 - The JSON import input is at the root of Settings, not in the Backup section. If a fold removes it while the file picker is open, the import is lost.
@@ -82,7 +84,7 @@ Three external references remain, all deliberate:
 
 ## Repeat meals
 
-`rankMeals` lists each distinct meal by name, most likely first. Recent weeks count more, and so does the same time of day. A meal logged on a later day gives no time of day. The + sheet shows the first six below the Photo button, and its search covers all meals ever logged.
+`rankMeals` lists each distinct meal by name, most likely first. Recent weeks count more, and so does the same time of day. A meal logged on a later day gives no time of day. Saved opens on the Usual list, which shows the first eight. Its search covers all meals ever logged.
 
 - The row buttons log at once (`quickAdd`): one portion, a half, or a double. The bar with Undo is the way back. A tap on the name opens the editor.
 - A half or a double keeps the single portion in `per`. `singlePortion` reads it, so the next repeat and a new favourite start from one portion. An edit to the entry removes `per`.
@@ -100,7 +102,7 @@ Meal photos live in IndexedDB (`macro_photos`), not in localStorage. An entry or
 
 ## One photo button
 
-Photo in the + sheet opens the camera immediately (2027-01-01). Julian does not select food or label.
+Photo opens the camera immediately (2027-01-01). Julian does not select food or label.
 
 - `analysePhoto` sends one request with the label instructions and the meal instructions. The model decides, does that one job, and puts `kind` in the reply. A separate detection request makes each photo slower, so do not add one.
 - A label reply goes to `normaliseLabel` and the label calculator. A meal reply goes to `foodResult`.
