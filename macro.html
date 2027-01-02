@@ -1203,7 +1203,16 @@ Return ONLY a JSON object (no markdown fences, no preamble) with this shape:
     // transcribes numbers; it must not do the kJ->kcal maths, which it gets
     // wrong). Prefer a printed Cal value; otherwise convert the kJ value.
     const fmtServings = (n) => `${Math.round(n * 100) / 100} serving${n === 1 ? '' : 's'}`;
-    const labelNum = (v) => (v == null || v === '' || !Number.isFinite(+v)) ? null : +v;
+    // A printed value can come back as text: "< 0.1g", "less than 1 g", "nil".
+    // Those are real readings, not unreadable ones (Julian, 2027-01-02). A "less
+    // than" counts as the printed limit. Anything with no number in it is null.
+    const labelNum = (v) => {
+      if (typeof v === 'number') return Number.isFinite(v) ? v : null;
+      const t = String(v == null ? '' : v).trim().toLowerCase();
+      if (/^(nil|none|trace|traces|nd|not detected|nil detected)\b/.test(t)) return 0;
+      const m = t.match(/^(?:<|≤|~|less than|under|about|approx\.?)?\s*=?\s*(\d+(?:,\d{3})*(?:\.\d+)?|\.\d+)\s*(mg\b)?/);
+      return m ? +m[1].replace(/,/g, '') / (m[2] ? 1000 : 1) : null;
+    };
     const kcalFromBlock = (b) => {
       if (!b) return null;
       const kcal = labelNum(b.energy_kcal);
@@ -1244,6 +1253,11 @@ Return ONLY a JSON object (no markdown fences, no preamble) with this shape:
         const f = 100 / ssg;
         p100 = { calories: Math.round(ps.calories * f), protein_g: r1(ps.protein_g, f), carbs_g: r1(ps.carbs_g, f), fat_g: r1(ps.fat_g, f) };
       }
+      // One figure lost in glare in one column: work it out from the other.
+      if (hasPs && has100 && ssg) for (const k of ['protein_g', 'carbs_g', 'fat_g']) {
+        if (ps[k] == null) ps[k] = r1(p100[k], ssg / 100);
+        else if (p100[k] == null) p100[k] = r1(ps[k], 100 / ssg);
+      }
       return {
         product_name: raw.product_name || null,
         serving_size_text: raw.serving_size_text || null,
@@ -1267,6 +1281,8 @@ ENERGY:
 COLUMNS: Australian panels have a "per serving" column and a "per 100g" column. Fill per_serving from the per-serving column and per_100g from the per-100g column. Read protein, total fat, and carbohydrate in grams for each column.
 
 ACCURACY: only record values you can actually read. If a value is blurry, cut off, or not visible, set it to null. Do NOT guess a number.
+
+LESS THAN: a value printed with a less-than sign or the words "less than" IS readable. Record the printed number without the sign: "< 0.1g" -> 0.1, "less than 1 g" -> 1. Record "nil" or "not detected" as 0. Do not use null for these.
 
 PRODUCT NAME: read the brand and product name from text printed on the package. If the product text is legible, use it (e.g. "John West Tuna in Springwater"). If you cannot actually read the product name, set product_name to null. Do NOT guess the product from the container's shape or colour. Sanity check: the macros should fit the product (a food with ~14g protein and ~3g fat per 100g is a lean protein like fish or tuna, not a nut butter).
 
@@ -1819,7 +1835,7 @@ ${packs.join('\n')}
     // while the camera intent is foregrounded), the tab silently reloads.
     // We use localStorage (not sessionStorage) because a full process kill
     // can wipe sessionStorage but leaves localStorage intact.
-    const BUILD_VERSION = '2027-01-02a-describe-keyboard';
+    const BUILD_VERSION = '2027-01-02b-less-than';
     // Window for the rolling-average line on the intake charts, in days.
     const SMOOTH_DAYS = 14;
     // Trailing window for each point on the maintenance-over-time chart. The
@@ -4391,7 +4407,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             protein: Math.round((ps.protein_g || 0) * f),
             carbs: Math.round((ps.carbs_g || 0) * f),
             fat: Math.round((ps.fat_g || 0) * f),
-            basis: `serving (${label.serving_size_g}g)`
+            basis: `${g}g`
           };
         }
         if (per100 && per100.calories != null) {
@@ -4401,7 +4417,7 @@ Return ONLY a JSON object (no markdown, no preamble):
             protein: Math.round((per100.protein_g || 0) * f),
             carbs: Math.round((per100.carbs_g || 0) * f),
             fat: Math.round((per100.fat_g || 0) * f),
-            basis: 'per 100g'
+            basis: `${g}g`
           };
         }
         return null;
@@ -4548,8 +4564,8 @@ Return ONLY a JSON object (no markdown, no preamble):
                   )}
                   {computed && (
                     <div style={{ background: C.accentSoft, borderRadius: 10, padding: 16, marginBottom: 16 }}>
-                      <div style={{ fontSize: 12, color: C.accent, textTransform: 'uppercase', letterSpacing: '0.08em', fontWeight: 600, marginBottom: 8 }}>
-                        Your portion ({computed.basis})
+                      <div style={{ fontSize: 13, color: C.accent, fontWeight: 600, marginBottom: 6 }}>
+                        Your portion: {computed.basis}
                       </div>
                       <div className="num display" style={{ fontSize: 34, fontWeight: 500 }}>
                         {computed.calories} <span style={{ fontSize: 14, color: C.inkMuted }}>kcal</span>
